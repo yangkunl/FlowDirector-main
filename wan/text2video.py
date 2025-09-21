@@ -274,34 +274,91 @@ class WanT2V:
         return videos[0] if self.rank == 0 else None
     
 
-    def load_video_frames(self, video_path, size=(832, 480)):
+    # def load_video_frames(self, video_path, size=(832, 480)):
+    #     r"""
+    #     Load video frames from the given path and preprocess them.
+
+    #     Args:
+    #         video_path (str): Path to the video file.
+    #         size (tuple[`int`], *optional*, defaults to (1280,720)): Target resolution for resizing frames.
+
+    #     Returns:
+    #         torch.Tensor: Tensor of video frames with shape (frame_num, C, H, W).
+    #     """
+    #     cap = cv2.VideoCapture(video_path)
+    #     if not cap.isOpened():
+    #         raise ValueError(f"Cannot open video file: {video_path}")
+
+    #     frames = []
+    #     while True:
+    #         ret, frame = cap.read()
+    #         if not ret:
+    #             break
+    #         # Convert BGR to RGB
+    #         frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    #         # Resize frame to target size
+    #         frame = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+    #         # Convert to tensor and normalize to [-1, 1]
+    #         frame = torch.from_numpy(frame).float().permute(2, 0, 1) / 127.5 - 1.0
+    #         # Convert to tensor and normailize to [0, 1]
+    #         # frame = torch.from_numpy(frame).float().permute(2, 0, 1) / 255
+    #         frames.append(frame)
+
+    #     cap.release()
+    #     if not frames:
+    #         raise ValueError(f"No frames found in video: {video_path}")
+
+    #     # Stack frames into a single tensor
+    #     frames_tensor = torch.stack(frames).permute(1, 0, 2, 3).to(self.device)
+    #     latents = self.vae.video_encode(frames_tensor)
+    #     return latents # [C, F, H, W]
+    def load_video_frames(self, video_path, size=(832, 480), target_frames=41):
         r"""
         Load video frames from the given path and preprocess them.
 
         Args:
             video_path (str): Path to the video file.
-            size (tuple[`int`], *optional*, defaults to (1280,720)): Target resolution for resizing frames.
+            size (tuple[`int`], *optional*, defaults to (832,480)): Target resolution for resizing frames.
+            target_frames (int, *optional*): Target number of frames to extract. If None, use all frames.
+                                        If provided, frames will be uniformly sampled to match this count.
 
         Returns:
-            torch.Tensor: Tensor of video frames with shape (frame_num, C, H, W).
+            torch.Tensor: Tensor of video frames with shape (C, target_frames, H, W).
         """
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
             raise ValueError(f"Cannot open video file: {video_path}")
 
+        # Get total frame count
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        
+        if target_frames is None:
+            # Use all frames
+            frame_indices = list(range(total_frames))
+        else:
+            # Uniformly sample target_frames from total_frames
+            if target_frames > total_frames:
+                logging.warning(f"target_frames ({target_frames}) > total_frames ({total_frames}). "
+                            f"Will use all {total_frames} frames.")
+                frame_indices = list(range(total_frames))
+            else:
+                # Create uniform sampling indices
+                frame_indices = np.linspace(0, total_frames - 1, target_frames, dtype=int).tolist()
+
         frames = []
-        while True:
+        for frame_idx in frame_indices:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
             ret, frame = cap.read()
             if not ret:
-                break
+                logging.warning(f"Failed to read frame at index {frame_idx}")
+                continue
+                
             # Convert BGR to RGB
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             # Resize frame to target size
             frame = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
             # Convert to tensor and normalize to [-1, 1]
             frame = torch.from_numpy(frame).float().permute(2, 0, 1) / 127.5 - 1.0
-            # Convert to tensor and normailize to [0, 1]
-            # frame = torch.from_numpy(frame).float().permute(2, 0, 1) / 255
             frames.append(frame)
 
         cap.release()
@@ -311,8 +368,7 @@ class WanT2V:
         # Stack frames into a single tensor
         frames_tensor = torch.stack(frames).permute(1, 0, 2, 3).to(self.device)
         latents = self.vae.video_encode(frames_tensor)
-        return latents # [C, F, H, W]
-
+        return latents # [C, target_frames, H, W]
 
     def find_subtokens_range(self, source_tokens, target_tokens):
         """
@@ -673,7 +729,618 @@ class WanT2V:
         # No expansion needed, it's already 4D
         return mask_4d
     
+    def our_edit(self,
+         target_prompt,
+         size=(832, 480),
+         frame_num=81,
+         shift=5.0,
+         sample_solver='unipc',
+         sampling_steps=50,
+         guide_scale=5.0,
+         tar_guide_scale=10.0,
+         n_prompt="",
+         seed=-1,
+         offload_model=True,
+         source_video_path=None,
+         source_prompt=None,
+         nmax_step=50,
+         nmin_step=0,
+         n_avg=10,
+         worse_avg = 1,
+         omega = 1,
+         source_words=None,
+         target_words=None,
+         window_size=11,
+         decay_factor=0.1
+         ):
+        """
+        我们自己的方法，待找到改进的地方，主要是还要找到mask与之前方法的不同之处
+        """
+        # preprocess - 保持与原函数一致
+        F = frame_num
+        W, H = size
+        target_shape = (self.vae.model.z_dim, (F - 1) // self.vae_stride[0] + 1,
+                        size[1] // self.vae_stride[1], size[0] // self.vae_stride[2])
+        seq_len = math.ceil((target_shape[2] * target_shape[3]) /
+                            (self.patch_size[1] * self.patch_size[2]) * 
+                            target_shape[1] / self.sp_size) * self.sp_size
+
+        if n_prompt == "":
+            n_prompt = self.sample_neg_prompt
+        seed = seed if seed >= 0 else random.randint(0, sys.maxsize)
+        torch.manual_seed(seed)
+
+        # 加载源视频
+        x_src = self.load_video_frames(source_video_path, size=size)
+        C_latent, F_latent, H_latent, W_latent = x_src.shape
+
+        # 计算提示词相对位置（保留视频相关逻辑）
+        source_words_idx = None
+        target_words_idx = None 
+        if source_words:
+            tk1 = self.text_encoder.tokenizer.tokenizer.tokenize(source_prompt, add_special_tokens=True)
+            tk2 = self.text_encoder.tokenizer.tokenizer.tokenize(source_words, add_special_tokens=True)
+            source_words_idx = self.find_subtokens_range(tk1[:-1], tk2[:-1])
+            
+        if target_words:
+            tk1 = self.text_encoder.tokenizer.tokenizer.tokenize(target_prompt, add_special_tokens=True)
+            tk2 = self.text_encoder.tokenizer.tokenizer.tokenize(target_words, add_special_tokens=True)
+            target_words_idx = self.find_subtokens_range(tk1[:-1], tk2[:-1])
+
+        # 编码源和目标文本提示
+        if not self.t5_cpu:
+            self.text_encoder.model.to(self.device)
+            context_src = self.text_encoder([source_prompt], self.device)
+            context_tar = self.text_encoder([target_prompt], self.device)
+            context_null = self.text_encoder([n_prompt], self.device)
+            if offload_model:
+                self.text_encoder.model.cpu()
+        else:
+            context_tar = self.text_encoder([target_prompt], torch.device('cpu'))
+            context_src = self.text_encoder([source_prompt], torch.device('cpu'))
+            context_null = self.text_encoder([n_prompt], torch.device('cpu'))
+            context_src = [t.to(self.device) for t in context_src]
+            context_tar = [t.to(self.device) for t in context_tar]
+            context_null = [t.to(self.device) for t in context_null]
+
+        # 保留视频相关的参数设置
+        arg_src_c = {'context': context_src, 'seq_len': seq_len, 'words_indices': source_words_idx, 'block_id': 18, 'type': 'src'}
+        arg_tar_c = {'context': context_tar, 'seq_len': seq_len, 'words_indices': target_words_idx, 'block_id': 18, 'type': 'tar'}
+        arg_unc = {'context': context_null, 'seq_len': seq_len}
+
+        # 初始化编辑路径
+        zt_edit = x_src.clone()
+
+        # 设置采样调度器
+        if sample_solver == 'unipc':
+            sample_scheduler = FlowUniPCMultistepScheduler(
+                num_train_timesteps=self.num_train_timesteps, shift=1, use_dynamic_shifting=False, solver_order=2)
+            sample_scheduler.set_timesteps(sampling_steps, device=self.device, shift=shift)
+            timesteps = sample_scheduler.timesteps
+        elif sample_solver == 'dpm++':
+            sample_scheduler = FlowDPMSolverMultistepScheduler(
+                num_train_timesteps=self.num_train_timesteps, shift=1, use_dynamic_shifting=False, solver_order=1)
+            sampling_sigmas = get_sampling_sigmas(sampling_steps, shift)
+            timesteps, _ = retrieve_timesteps(sample_scheduler, device=self.device, sigmas=sampling_sigmas)
+        else:
+            raise NotImplementedError("Unsupported solver.")
+
+        self.model.to(self.device)
+        
+        # 最原始的编辑过程
+        with amp.autocast(dtype=self.param_dtype), torch.no_grad():
+            for index, t in enumerate(tqdm(timesteps)):
+                t_next = timesteps[timesteps.tolist().index(t) + 1] if t > timesteps[-1] else 0
+                arg_src_c["timestep"] = t
+                arg_tar_c["timestep"] = t
+                arg_unc["timestep"] = t
+                timestep = torch.tensor([t], device=self.device)
+
+                if sampling_steps - (index + 1) >= nmax_step:
+                    continue
                     
+                if sampling_steps - (index + 1) >= nmin_step:
+                    # 原始编辑逻辑：只使用两个速度场相减
+                    t_i = t / 1000.0
+                    t_im1 = t_next / 1000.0
+                    
+                    # 生成噪声
+                    fwd_noise = torch.randn_like(zt_edit, device=self.device)
+
+                    # 计算源路径和目标路径
+                    zt_src = (1 - t_i) * x_src + t_i * fwd_noise
+                    zt_tar = zt_edit + zt_src - x_src
+                    # 如果也是像DDS一样直接对zt_edit加噪呢(效果不行)：
+                    # zt_tar = (1 - t_i) * zt_edit + t_i * fwd_noise
+
+                    # 计算源和目标噪声预测
+                    noise_pred_src, src_attn_map = self.model([zt_src], t=timestep, **arg_src_c)
+                    noise_pred_tar, tar_attn_map = self.model([zt_tar], t=timestep, **arg_tar_c)
+                    noise_pred_src, noise_pred_tar = noise_pred_src[0], noise_pred_tar[0]
+                    
+                    # 计算无条件预测
+                    noise_pred_uncond_src, _ = self.model([zt_src], t=timestep, **arg_unc)
+                    noise_pred_uncond_tar, _ = self.model([zt_tar], t=timestep, **arg_unc)
+                    noise_pred_uncond_src, noise_pred_uncond_tar = noise_pred_uncond_src[0], noise_pred_uncond_tar[0]
+
+                    # CFG引导
+                    noise_pred_src_guided = noise_pred_uncond_src + guide_scale * (noise_pred_src - noise_pred_uncond_src)
+                    noise_pred_tar_guided = noise_pred_uncond_tar + tar_guide_scale * (noise_pred_tar - noise_pred_uncond_tar)
+                    
+                    # 核心：只是两个速度场相减
+                    V_delta = noise_pred_tar_guided - noise_pred_src_guided
+                    
+                    # 简单的注意力掩码（保留视频相关逻辑）
+                    attn_mask = torch.ones_like(zt_edit)
+                    if src_attn_map is not None or tar_attn_map is not None:
+                        sum_attn_mask = torch.zeros_like(zt_edit)
+                        
+                        if src_attn_map is not None:
+                            src_attn_mask = self.create_binary_mask(src_attn_map,
+                                                                    n=window_size,
+                                                                    pooling_mode='avg',
+                                                                    threshold=torch.mean(src_attn_map).item(),
+                                                                    threshold_method='fixed')
+                            sum_attn_mask += src_attn_mask
+                            
+                        if tar_attn_map is not None:
+                            tar_attn_mask = self.create_binary_mask(tar_attn_map,
+                                                                    n=window_size,
+                                                                    pooling_mode='avg',
+                                                                    threshold=torch.mean(tar_attn_map).item(),
+                                                                    threshold_method='fixed')
+                            sum_attn_mask += tar_attn_mask
+                            
+                        attn_mask = torch.clamp(sum_attn_mask, min=0.0, max=1.0)
+                        attn_mask = self.soften_mask_edges(attn_mask, decay_factor=decay_factor)
+
+                    # 应用掩码后的最终速度差
+                    V_delta_final = V_delta * attn_mask
+
+                    # 更新编辑路径
+                    zt_edit = zt_edit + (t_im1 - t_i) * V_delta_final \
+                        + 0.001 * (zt_src - t_i * noise_pred_src - zt_edit + t_i * noise_pred_tar_guided)
+
+                else:
+                    # 后续步骤使用目标引导采样
+                    print("Simple Edit: Using standard target-guided sampling.")
+                    # import pdb; pdb.set_trace()
+                    if index == sampling_steps - nmin_step:
+                        fwd_noise = torch.randn_like(zt_edit, device=self.device)
+                        print(f"{t}: Adding noise to zt_edit for standard sampling.")
+                        zt_edit = (1 - t / 1000.0) * zt_edit + (t / 1000.0) * fwd_noise
+
+                    noise_pred_uncond, _ = self.model([zt_edit], t=timestep, context=context_null, seq_len=seq_len)
+                    noise_pred_cond, _ = self.model([zt_edit], t=timestep, context=context_tar, seq_len=seq_len)
+                    noise_pred_cond, noise_pred_uncond = noise_pred_cond[0], noise_pred_uncond[0]
+                    noise_pred = noise_pred_uncond + 10 * (noise_pred_cond - noise_pred_uncond)
+
+                    temp_x0 = sample_scheduler.step(
+                        noise_pred.unsqueeze(0),
+                        t,
+                        zt_edit.unsqueeze(0),
+                        return_dict=False)[0]
+                    
+                    zt_edit = temp_x0.squeeze(0)
+            
+        # 解码编辑结果
+        if offload_model:
+            self.model.cpu()
+        if self.rank == 0:
+            videos = self.vae.decode([zt_edit])
+            return videos[0]
+        return None
+
+    def flowalign_edit(self,
+         target_prompt,
+         size=(832, 480),
+         frame_num=81,
+         shift=5.0,
+         sample_solver='unipc',
+         sampling_steps=50,
+         guide_scale=5.0,
+         tar_guide_scale=10.0,
+         n_prompt="",
+         seed=-1,
+         offload_model=True,
+         source_video_path=None,
+         source_prompt=None,
+         nmax_step=50,
+         nmin_step=0,
+         n_avg=10,
+         worse_avg = 1,
+         omega = 1,
+         source_words=None,
+         target_words=None,
+         window_size=11,
+         decay_factor=0.1
+         ):
+        """
+        最原始的视频编辑函数，只使用两个速度场相减的核心逻辑
+        带mask的Flow edit, 有效果，mask有效果，flowedit也有效果。
+        """
+        # preprocess - 保持与原函数一致
+        F = frame_num
+        W, H = size
+        target_shape = (self.vae.model.z_dim, (F - 1) // self.vae_stride[0] + 1,
+                        size[1] // self.vae_stride[1], size[0] // self.vae_stride[2])
+        seq_len = math.ceil((target_shape[2] * target_shape[3]) /
+                            (self.patch_size[1] * self.patch_size[2]) * 
+                            target_shape[1] / self.sp_size) * self.sp_size
+
+        if n_prompt == "":
+            n_prompt = self.sample_neg_prompt
+        seed = seed if seed >= 0 else random.randint(0, sys.maxsize)
+        torch.manual_seed(seed)
+
+        # 加载源视频
+        x_src = self.load_video_frames(source_video_path, size=size)
+        C_latent, F_latent, H_latent, W_latent = x_src.shape
+
+        # 计算提示词相对位置（保留视频相关逻辑）
+        source_words_idx = None
+        target_words_idx = None 
+        if source_words:
+            tk1 = self.text_encoder.tokenizer.tokenizer.tokenize(source_prompt, add_special_tokens=True)
+            tk2 = self.text_encoder.tokenizer.tokenizer.tokenize(source_words, add_special_tokens=True)
+            source_words_idx = self.find_subtokens_range(tk1[:-1], tk2[:-1])
+            
+        if target_words:
+            tk1 = self.text_encoder.tokenizer.tokenizer.tokenize(target_prompt, add_special_tokens=True)
+            tk2 = self.text_encoder.tokenizer.tokenizer.tokenize(target_words, add_special_tokens=True)
+            target_words_idx = self.find_subtokens_range(tk1[:-1], tk2[:-1])
+
+        # 编码源和目标文本提示
+        if not self.t5_cpu:
+            self.text_encoder.model.to(self.device)
+            context_src = self.text_encoder([source_prompt], self.device)
+            context_tar = self.text_encoder([target_prompt], self.device)
+            context_null = self.text_encoder([n_prompt], self.device)
+            if offload_model:
+                self.text_encoder.model.cpu()
+        else:
+            context_tar = self.text_encoder([target_prompt], torch.device('cpu'))
+            context_src = self.text_encoder([source_prompt], torch.device('cpu'))
+            context_null = self.text_encoder([n_prompt], torch.device('cpu'))
+            context_src = [t.to(self.device) for t in context_src]
+            context_tar = [t.to(self.device) for t in context_tar]
+            context_null = [t.to(self.device) for t in context_null]
+
+        # 保留视频相关的参数设置
+        logging.info(f"context_src[0] shape: {context_src[0].shape}")
+        logging.info(f"context_tar[0] shape: {context_tar[0].shape}")
+        logging.info(f"context_null[0] shape: {context_null[0].shape}")
+        logging.info(f"source_words_idx: {source_words_idx}")
+        logging.info(f"target_words_idx: {target_words_idx}")
+        logging.info(f"seq_len: {seq_len}")
+        arg_src_c = {'context': context_src, 'seq_len': seq_len, 'words_indices': source_words_idx, 'block_id': 18, 'type': 'src'}
+        arg_tar_c = {'context': context_tar, 'seq_len': seq_len, 'words_indices': target_words_idx, 'block_id': 18, 'type': 'tar'}
+        arg_unc = {'context': context_null, 'seq_len': seq_len}
+
+        # 初始化编辑路径
+        zt_edit = x_src.clone()
+
+        # 设置采样调度器
+        if sample_solver == 'unipc':
+            sample_scheduler = FlowUniPCMultistepScheduler(
+                num_train_timesteps=self.num_train_timesteps, shift=1, use_dynamic_shifting=False, solver_order=2)
+            sample_scheduler.set_timesteps(sampling_steps, device=self.device, shift=shift)
+            timesteps = sample_scheduler.timesteps
+        elif sample_solver == 'dpm++':
+            sample_scheduler = FlowDPMSolverMultistepScheduler(
+                num_train_timesteps=self.num_train_timesteps, shift=1, use_dynamic_shifting=False, solver_order=1)
+            sampling_sigmas = get_sampling_sigmas(sampling_steps, shift)
+            timesteps, _ = retrieve_timesteps(sample_scheduler, device=self.device, sigmas=sampling_sigmas)
+        else:
+            raise NotImplementedError("Unsupported solver.")
+
+        self.model.to(self.device)
+        
+        # 最原始的编辑过程
+        with amp.autocast(dtype=self.param_dtype), torch.no_grad():
+            for index, t in enumerate(tqdm(timesteps)):
+                t_next = timesteps[timesteps.tolist().index(t) + 1] if t > timesteps[-1] else 0
+                arg_src_c["timestep"] = t
+                arg_tar_c["timestep"] = t
+                arg_unc["timestep"] = t
+                timestep = torch.tensor([t], device=self.device)
+
+                if sampling_steps - (index + 1) >= nmax_step:
+                    continue
+                    
+                if sampling_steps - (index + 1) >= nmin_step:
+                    # 原始编辑逻辑：只使用两个速度场相减
+                    t_i = t / 1000.0
+                    t_im1 = t_next / 1000.0
+                    
+                    # 生成噪声
+                    fwd_noise = torch.randn_like(zt_edit, device=self.device)
+
+                    # 计算源路径和目标路径
+                    zt_src = (1 - t_i) * x_src + t_i * fwd_noise
+                    zt_tar = zt_edit + zt_src - x_src
+                    # 如果也是像DDS一样直接对zt_edit加噪呢(效果不行)：
+                    # zt_tar = (1 - t_i) * zt_edit + t_i * fwd_noise
+
+                    # 计算源和目标噪声预测
+                    noise_pred_src, src_attn_map = self.model([zt_src], t=timestep, **arg_src_c)
+                    noise_pred_tar, tar_attn_map = self.model([zt_tar], t=timestep, **arg_tar_c)
+                    noise_pred_src, noise_pred_tar = noise_pred_src[0], noise_pred_tar[0]
+                    
+                    # 计算无条件预测
+                    noise_pred_uncond_src, _ = self.model([zt_src], t=timestep, **arg_unc)
+                    noise_pred_uncond_tar, _ = self.model([zt_tar], t=timestep, **arg_unc)
+                    noise_pred_uncond_src, noise_pred_uncond_tar = noise_pred_uncond_src[0], noise_pred_uncond_tar[0]
+
+                    # CFG引导
+                    noise_pred_src_guided = noise_pred_uncond_src + guide_scale * (noise_pred_src - noise_pred_uncond_src)
+                    noise_pred_tar_guided = noise_pred_uncond_tar + tar_guide_scale * (noise_pred_tar - noise_pred_uncond_tar)
+                    
+                    # 核心：只是两个速度场相减
+                    V_delta = noise_pred_tar_guided - noise_pred_src_guided
+                    
+                    # 简单的注意力掩码（保留视频相关逻辑）
+                    # attn_mask = torch.ones_like(zt_edit)
+                    # if src_attn_map is not None or tar_attn_map is not None:
+                    #     sum_attn_mask = torch.zeros_like(zt_edit)
+                        
+                    #     if src_attn_map is not None:
+                    #         src_attn_mask = self.create_binary_mask(src_attn_map,
+                    #                                                 n=window_size,
+                    #                                                 pooling_mode='avg',
+                    #                                                 threshold=torch.mean(src_attn_map).item(),
+                    #                                                 threshold_method='fixed')
+                    #         sum_attn_mask += src_attn_mask
+                            
+                    #     if tar_attn_map is not None:
+                    #         tar_attn_mask = self.create_binary_mask(tar_attn_map,
+                    #                                                 n=window_size,
+                    #                                                 pooling_mode='avg',
+                    #                                                 threshold=torch.mean(tar_attn_map).item(),
+                    #                                                 threshold_method='fixed')
+                    #         sum_attn_mask += tar_attn_mask
+                            
+                    #     attn_mask = torch.clamp(sum_attn_mask, min=0.0, max=1.0)
+                    #     attn_mask = self.soften_mask_edges(attn_mask, decay_factor=decay_factor)
+
+                    # 应用掩码后的最终速度差
+                    # V_delta_final = V_delta * attn_mask
+                    V_delta_final = V_delta
+
+                    # 更新编辑路径
+                    zt_edit = zt_edit + (t_im1 - t_i) * V_delta_final \
+                        + 0.001 * (zt_src - t_i * noise_pred_src - zt_edit + t_i * noise_pred_tar_guided)
+
+                else:
+                    # 后续步骤使用目标引导采样
+                    print("Simple Edit: Using standard target-guided sampling.")
+                    # import pdb; pdb.set_trace()
+                    if index == sampling_steps - nmin_step:
+                        fwd_noise = torch.randn_like(zt_edit, device=self.device)
+                        print(f"{t}: Adding noise to zt_edit for standard sampling.")
+                        zt_edit = (1 - t / 1000.0) * zt_edit + (t / 1000.0) * fwd_noise
+
+                    noise_pred_uncond, _ = self.model([zt_edit], t=timestep, context=context_null, seq_len=seq_len)
+                    noise_pred_cond, _ = self.model([zt_edit], t=timestep, context=context_tar, seq_len=seq_len)
+                    noise_pred_cond, noise_pred_uncond = noise_pred_cond[0], noise_pred_uncond[0]
+                    noise_pred = noise_pred_uncond + 10 * (noise_pred_cond - noise_pred_uncond)
+
+                    temp_x0 = sample_scheduler.step(
+                        noise_pred.unsqueeze(0),
+                        t,
+                        zt_edit.unsqueeze(0),
+                        return_dict=False)[0]
+                    
+                    zt_edit = temp_x0.squeeze(0)
+            
+        # 解码编辑结果
+        if offload_model:
+            self.model.cpu()
+        if self.rank == 0:
+            videos = self.vae.decode([zt_edit])
+            return videos[0]
+        return None
+
+    def simple_edit(self,
+         target_prompt,
+         size=(832, 480),
+         frame_num=81,
+         shift=5.0,
+         sample_solver='unipc',
+         sampling_steps=50,
+         guide_scale=5.0,
+         tar_guide_scale=10.0,
+         n_prompt="",
+         seed=-1,
+         offload_model=True,
+         source_video_path=None,
+         source_prompt=None,
+         nmax_step=50,
+         nmin_step=0,
+         n_avg=10,
+         worse_avg = 1,
+         omega = 1,
+         source_words=None,
+         target_words=None,
+         window_size=11,
+         decay_factor=0.1
+         ):
+        """
+        最原始的视频编辑函数，只使用两个速度场相减的核心逻辑
+        带mask的Flow edit, 有效果，mask有效果，flowedit也有效果。
+        """
+        # preprocess - 保持与原函数一致
+        F = frame_num
+        W, H = size
+        target_shape = (self.vae.model.z_dim, (F - 1) // self.vae_stride[0] + 1,
+                        size[1] // self.vae_stride[1], size[0] // self.vae_stride[2])
+        seq_len = math.ceil((target_shape[2] * target_shape[3]) /
+                            (self.patch_size[1] * self.patch_size[2]) * 
+                            target_shape[1] / self.sp_size) * self.sp_size
+
+        if n_prompt == "":
+            n_prompt = self.sample_neg_prompt
+        seed = seed if seed >= 0 else random.randint(0, sys.maxsize)
+        torch.manual_seed(seed)
+
+        # 加载源视频
+        x_src = self.load_video_frames(source_video_path, size=size)
+        C_latent, F_latent, H_latent, W_latent = x_src.shape
+
+        # 计算提示词相对位置（保留视频相关逻辑）
+        source_words_idx = None
+        target_words_idx = None 
+        if source_words:
+            tk1 = self.text_encoder.tokenizer.tokenizer.tokenize(source_prompt, add_special_tokens=True)
+            tk2 = self.text_encoder.tokenizer.tokenizer.tokenize(source_words, add_special_tokens=True)
+            source_words_idx = self.find_subtokens_range(tk1[:-1], tk2[:-1])
+            
+        if target_words:
+            tk1 = self.text_encoder.tokenizer.tokenizer.tokenize(target_prompt, add_special_tokens=True)
+            tk2 = self.text_encoder.tokenizer.tokenizer.tokenize(target_words, add_special_tokens=True)
+            target_words_idx = self.find_subtokens_range(tk1[:-1], tk2[:-1])
+
+        # 编码源和目标文本提示
+        if not self.t5_cpu:
+            self.text_encoder.model.to(self.device)
+            context_src = self.text_encoder([source_prompt], self.device)
+            context_tar = self.text_encoder([target_prompt], self.device)
+            context_null = self.text_encoder([n_prompt], self.device)
+            if offload_model:
+                self.text_encoder.model.cpu()
+        else:
+            context_tar = self.text_encoder([target_prompt], torch.device('cpu'))
+            context_src = self.text_encoder([source_prompt], torch.device('cpu'))
+            context_null = self.text_encoder([n_prompt], torch.device('cpu'))
+            context_src = [t.to(self.device) for t in context_src]
+            context_tar = [t.to(self.device) for t in context_tar]
+            context_null = [t.to(self.device) for t in context_null]
+
+        # 保留视频相关的参数设置
+        arg_src_c = {'context': context_src, 'seq_len': seq_len, 'words_indices': source_words_idx, 'block_id': 18, 'type': 'src'}
+        arg_tar_c = {'context': context_tar, 'seq_len': seq_len, 'words_indices': target_words_idx, 'block_id': 18, 'type': 'tar'}
+        arg_unc = {'context': context_null, 'seq_len': seq_len}
+
+        # 初始化编辑路径
+        zt_edit = x_src.clone()
+
+        # 设置采样调度器
+        if sample_solver == 'unipc':
+            sample_scheduler = FlowUniPCMultistepScheduler(
+                num_train_timesteps=self.num_train_timesteps, shift=1, use_dynamic_shifting=False, solver_order=2)
+            sample_scheduler.set_timesteps(sampling_steps, device=self.device, shift=shift)
+            timesteps = sample_scheduler.timesteps
+        elif sample_solver == 'dpm++':
+            sample_scheduler = FlowDPMSolverMultistepScheduler(
+                num_train_timesteps=self.num_train_timesteps, shift=1, use_dynamic_shifting=False, solver_order=1)
+            sampling_sigmas = get_sampling_sigmas(sampling_steps, shift)
+            timesteps, _ = retrieve_timesteps(sample_scheduler, device=self.device, sigmas=sampling_sigmas)
+        else:
+            raise NotImplementedError("Unsupported solver.")
+
+        self.model.to(self.device)
+        
+        # 最原始的编辑过程
+        with amp.autocast(dtype=self.param_dtype), torch.no_grad():
+            for index, t in enumerate(tqdm(timesteps)):
+                t_next = timesteps[timesteps.tolist().index(t) + 1] if t > timesteps[-1] else 0
+                arg_src_c["timestep"] = t
+                arg_tar_c["timestep"] = t
+                arg_unc["timestep"] = t
+                timestep = torch.tensor([t], device=self.device)
+
+                if sampling_steps - (index + 1) >= nmax_step:
+                    continue
+                    
+                if sampling_steps - (index + 1) >= nmin_step:
+                    # 原始编辑逻辑：只使用两个速度场相减
+                    t_i = t / 1000.0
+                    t_im1 = t_next / 1000.0
+                    
+                    # 生成噪声
+                    fwd_noise = torch.randn_like(zt_edit, device=self.device)
+
+                    # 计算源路径和目标路径
+                    zt_src = (1 - t_i) * x_src + t_i * fwd_noise
+                    zt_tar = zt_edit + zt_src - x_src
+                                            
+                    # 计算源和目标噪声预测
+                    noise_pred_src, src_attn_map = self.model([zt_src], t=timestep, **arg_src_c)
+                    noise_pred_tar, tar_attn_map = self.model([zt_tar], t=timestep, **arg_tar_c)
+                    noise_pred_src, noise_pred_tar = noise_pred_src[0], noise_pred_tar[0]
+                    
+                    # 计算无条件预测
+                    noise_pred_uncond_src, _ = self.model([zt_src], t=timestep, **arg_unc)
+                    noise_pred_uncond_tar, _ = self.model([zt_tar], t=timestep, **arg_unc)
+                    noise_pred_uncond_src, noise_pred_uncond_tar = noise_pred_uncond_src[0], noise_pred_uncond_tar[0]
+
+                    # CFG引导
+                    noise_pred_src_guided = noise_pred_uncond_src + guide_scale * (noise_pred_src - noise_pred_uncond_src)
+                    noise_pred_tar_guided = noise_pred_uncond_tar + tar_guide_scale * (noise_pred_tar - noise_pred_uncond_tar)
+                    
+                    # 核心：只是两个速度场相减
+                    V_delta = noise_pred_tar_guided - noise_pred_src_guided
+                    
+                    # 简单的注意力掩码（保留视频相关逻辑）
+                    attn_mask = torch.ones_like(zt_edit)
+                    if src_attn_map is not None or tar_attn_map is not None:
+                        sum_attn_mask = torch.zeros_like(zt_edit)
+                        
+                        if src_attn_map is not None:
+                            src_attn_mask = self.create_binary_mask(src_attn_map,
+                                                                    n=window_size,
+                                                                    pooling_mode='avg',
+                                                                    threshold=torch.mean(src_attn_map).item(),
+                                                                    threshold_method='fixed')
+                            sum_attn_mask += src_attn_mask
+                            
+                        if tar_attn_map is not None:
+                            tar_attn_mask = self.create_binary_mask(tar_attn_map,
+                                                                    n=window_size,
+                                                                    pooling_mode='avg',
+                                                                    threshold=torch.mean(tar_attn_map).item(),
+                                                                    threshold_method='fixed')
+                            sum_attn_mask += tar_attn_mask
+                            
+                        attn_mask = torch.clamp(sum_attn_mask, min=0.0, max=1.0)
+                        attn_mask = self.soften_mask_edges(attn_mask, decay_factor=decay_factor)
+
+                    # 应用掩码后的最终速度差
+                    V_delta_final = V_delta * attn_mask
+
+                    # 更新编辑路径
+                    zt_edit = zt_edit + (t_im1 - t_i) * V_delta_final                
+                    
+                else:
+                    # 后续步骤使用目标引导采样
+                    print("Simple Edit: Using standard target-guided sampling.")
+                    # import pdb; pdb.set_trace()
+                    if index == sampling_steps - nmin_step:
+                        fwd_noise = torch.randn_like(zt_edit, device=self.device)
+                        print(f"{t}: Adding noise to zt_edit for standard sampling.")
+                        zt_edit = (1 - t / 1000.0) * zt_edit + (t / 1000.0) * fwd_noise
+
+                    noise_pred_uncond, _ = self.model([zt_edit], t=timestep, context=context_null, seq_len=seq_len)
+                    noise_pred_cond, _ = self.model([zt_edit], t=timestep, context=context_tar, seq_len=seq_len)
+                    noise_pred_cond, noise_pred_uncond = noise_pred_cond[0], noise_pred_uncond[0]
+                    noise_pred = noise_pred_uncond + 10 * (noise_pred_cond - noise_pred_uncond)
+
+                    temp_x0 = sample_scheduler.step(
+                        noise_pred.unsqueeze(0),
+                        t,
+                        zt_edit.unsqueeze(0),
+                        return_dict=False)[0]
+                    
+                    zt_edit = temp_x0.squeeze(0)
+            
+        # 解码编辑结果
+        if offload_model:
+            self.model.cpu()
+        if self.rank == 0:
+            videos = self.vae.decode([zt_edit])
+            return videos[0]
+        return None
+    # 修改edit函数
     def edit(self,
              target_prompt,
              size=(832, 480),
@@ -696,9 +1363,7 @@ class WanT2V:
              source_words=None,
              target_words=None,
              window_size=11,
-             decay_factor=0.1,
-             tmd_window_size=11,
-             tmd_stride=8
+             decay_factor=0.1
              ):
         # preprocess
         F = frame_num
@@ -719,16 +1384,6 @@ class WanT2V:
         x_src = self.load_video_frames(source_video_path, size=size)
         C_latent, F_latent, H_latent, W_latent = x_src.shape
 
-        # Validate TMD parameters
-        if tmd_window_size > F_latent:
-            logging.warning(f"tmd_window_size ({tmd_window_size}) > latent frames ({F_latent}). Using full sequence as one window.")
-            tmd_window_size = F_latent
-            tmd_stride = F_latent
-        elif tmd_stride <= 0:
-             logging.warning(f"Invalid tmd_stride ({tmd_stride}). Setting stride to window size / 2.")
-             tmd_stride = max(1, tmd_window_size // 2)
-             
-             
         # 计算提示词相对位置，通过这个相对位置，可以通过cross-attention定位到对应的空间位置，进而进行相应的编辑操作
         source_words_idx = None
         target_words_idx = None 
@@ -802,88 +1457,60 @@ class WanT2V:
                     v_worse = torch.zeros_like(zt_edit)
                     v_mask = torch.zeros_like(zt_edit)
                     for time in range(n_avg):
-                        # --- Temporal MultiDiffusion Logic ---
-                        V_delta_accumulator = torch.zeros_like(zt_edit)
-                        window_counts = torch.zeros_like(zt_edit) # Use float for division later
-                        window_mask_sum = torch.zeros_like(zt_edit)    
-                        fwd_noise = torch.randn_like(zt_edit[:, 0:tmd_window_size, :, :], device=self.device)
-                        # for f_start in range(0, F_latent, tmd_stride):
-                        if tmd_window_size >= F_latent:
-                            window_starts = [0]
-                        else:
-                            window_starts = list(range(0, F_latent - tmd_window_size, tmd_stride))
-                            last_possible_start = F_latent - tmd_window_size
-                            if not window_starts or window_starts[-1] < last_possible_start:
-                                if last_possible_start >= 0:
-                                    window_starts.append(last_possible_start)
+                        fwd_noise = torch.randn_like(zt_edit, device=self.device)
 
-                        for f_start in window_starts:
-                            f_end = F_latent if tmd_window_size >= F_latent else f_start + tmd_window_size
-
-                            # --- Calculate V_delta within the window ---
-                            # Extract window slices
-                            zt_edit_w = zt_edit[:, f_start:f_end, :, :]
-                            x_src_w = x_src[:, f_start:f_end, :, :]  
-
-                            # 计算 zt_src
-                            zt_src = (1 - t_i) * x_src_w + t_i * fwd_noise
-                            zt_tar = zt_edit_w + zt_src - x_src_w
+                        # 计算 zt_src
+                        zt_src = (1 - t_i) * x_src + t_i * fwd_noise
+                        zt_tar = zt_edit + zt_src - x_src
                                                 
-                        
-                            # 计算源和目标噪声预测
-                            noise_pred_src, src_attn_map = self.model([zt_src], t=timestep, **arg_src_c)
-                            noise_pred_tar, tar_attn_map = self.model([zt_tar], t=timestep, **arg_tar_c)
-                            noise_pred_src, noise_pred_tar = noise_pred_src[0], noise_pred_tar[0]
-                            # uncond
-                            noise_pred_uncond_src, _ = self.model([zt_src], t=timestep, **arg_unc)
-                            noise_pred_uncond_tar, _ = self.model([zt_tar], t=timestep, **arg_unc)
-                            noise_pred_uncond_src, noise_pred_uncond_tar = noise_pred_uncond_src[0], noise_pred_uncond_tar[0]
+                        # 计算源和目标噪声预测
+                        noise_pred_src, src_attn_map = self.model([zt_src], t=timestep, **arg_src_c)
+                        noise_pred_tar, tar_attn_map = self.model([zt_tar], t=timestep, **arg_tar_c)
+                        noise_pred_src, noise_pred_tar = noise_pred_src[0], noise_pred_tar[0]
+                        # uncond
+                        noise_pred_uncond_src, _ = self.model([zt_src], t=timestep, **arg_unc)
+                        noise_pred_uncond_tar, _ = self.model([zt_tar], t=timestep, **arg_unc)
+                        noise_pred_uncond_src, noise_pred_uncond_tar = noise_pred_uncond_src[0], noise_pred_uncond_tar[0]
 
-                            # 计算引导后的噪声预测
-                            noise_pred_src_guided = noise_pred_uncond_src + guide_scale * (noise_pred_src - noise_pred_uncond_src)
-                            noise_pred_tar_guided = noise_pred_uncond_tar + tar_guide_scale * (noise_pred_tar - noise_pred_uncond_tar)
-                            
-                            sum_attn_mask = torch.zeros_like(zt_edit_w)
-                            
-                            conflict_map = self.generate_conflict_map(noise_pred_src_guided, noise_pred_tar_guided)
-                            # 用交叉注意力机制计算的mask图
-                            raw_mask = self.compute_dynamic_source_mask(conflict_map, 0.5)
-                            clamped_mask = torch.clamp(raw_mask, min=0.0, max=1.0)
-                            conflict_mask = 5.0 - 4.0 * clamped_mask
-                                                        
-                            if src_attn_map is not None:
-                                src_attn_mask = self.create_binary_mask(src_attn_map,
-                                                                        n=window_size,
-                                                                        pooling_mode='avg',
-                                                                        threshold=torch.mean(src_attn_map).item(),
-                                                                        threshold_method='fixed')
-                                
-                                sum_attn_mask += src_attn_mask
-                                
-                            if tar_attn_map is not None:
-                                tar_attn_mask = self.create_binary_mask(tar_attn_map,
-                                                                        n=window_size,
-                                                                        pooling_mode='avg',
-                                                                        threshold=torch.mean(tar_attn_map).item(),
-                                                                        threshold_method='fixed')
-                                
-                                sum_attn_mask += tar_attn_mask
-                                
-                            sum_attn_mask = torch.clamp(sum_attn_mask, min=0.0, max=1.0)
+                        # 计算引导后的噪声预测
+                        noise_pred_src_guided = noise_pred_uncond_src + guide_scale * (noise_pred_src - noise_pred_uncond_src)
+                        noise_pred_tar_guided = noise_pred_uncond_tar + tar_guide_scale * (noise_pred_tar - noise_pred_uncond_tar)
                         
-                            V_delta = noise_pred_tar_guided - noise_pred_src_guided
+                        sum_attn_mask = torch.zeros_like(zt_edit)
+                        
+                        conflict_map = self.generate_conflict_map(noise_pred_src_guided, noise_pred_tar_guided)
+                        # 用交叉注意力机制计算的mask图
+                        raw_mask = self.compute_dynamic_source_mask(conflict_map, 0.5)
+                        clamped_mask = torch.clamp(raw_mask, min=0.0, max=1.0)
+                        conflict_mask = 5.0 - 4.0 * clamped_mask
+                                                    
+                        if src_attn_map is not None:
+                            src_attn_mask = self.create_binary_mask(src_attn_map,
+                                                                    n=window_size,
+                                                                    pooling_mode='avg',
+                                                                    threshold=torch.mean(src_attn_map).item(),
+                                                                    threshold_method='fixed')
                             
-                            # Accumulate results
-                            V_delta_accumulator[:, f_start:f_end, :, :] += V_delta
-                            window_counts[:, f_start:f_end, :, :] += 1.0
-                            window_mask_sum[:, f_start:f_end, :, :] += sum_attn_mask
-
-                        V_delta_final = V_delta_accumulator / torch.clamp(window_counts, min=1.0) # Avoid division by zero
-                        v_delta_sum += V_delta_final
-                        v_list.append(V_delta_final)
-                        v_mask += window_mask_sum
+                            sum_attn_mask += src_attn_mask
+                            
+                        if tar_attn_map is not None:
+                            tar_attn_mask = self.create_binary_mask(tar_attn_map,
+                                                                    n=window_size,
+                                                                    pooling_mode='avg',
+                                                                    threshold=torch.mean(tar_attn_map).item(),
+                                                                    threshold_method='fixed')
+                            
+                            sum_attn_mask += tar_attn_mask
+                            
+                        sum_attn_mask = torch.clamp(sum_attn_mask, min=0.0, max=1.0)
+                    
+                        V_delta = noise_pred_tar_guided - noise_pred_src_guided
+                        
+                        v_delta_sum += V_delta
+                        v_list.append(V_delta)
+                        v_mask += sum_attn_mask
                         if time < worse_avg:
-                            v_worse += V_delta_final
+                            v_worse += V_delta
 
                     v_list = torch.stack(v_list, dim=0) 
                     V_delta_better = v_list.mean(dim=0)
@@ -929,5 +1556,262 @@ class WanT2V:
             videos = self.vae.decode([zt_edit])
             return videos[0]
         return None
+    
+                    
+    # def edit(self,
+    #          target_prompt,
+    #          size=(832, 480),
+    #          frame_num=81,
+    #          shift=5.0,
+    #          sample_solver='unipc',
+    #          sampling_steps=50,
+    #          guide_scale=5.0,
+    #          tar_guide_scale=10.0,
+    #          n_prompt="",
+    #          seed=-1,
+    #          offload_model=True,
+    #          source_video_path=None,
+    #          source_prompt=None,
+    #          nmax_step=50,
+    #          nmin_step=0,     
+    #          n_avg=5,
+    #          worse_avg=3,
+    #          omega=3,
+    #          source_words=None,
+    #          target_words=None,
+    #          window_size=11,
+    #          decay_factor=0.1,
+    #          tmd_window_size=11,
+    #          tmd_stride=8
+    #          ):
+    #     # preprocess
+    #     F = frame_num
+    #     W, H = size
+    #     target_shape = (self.vae.model.z_dim, (F - 1) // self.vae_stride[0] + 1,
+    #                     size[1] // self.vae_stride[1], size[0] // self.vae_stride[2])
+    #     seq_len = math.ceil((target_shape[2] * target_shape[3]) /
+    #                         (self.patch_size[1] * self.patch_size[2]) * 
+    #                         target_shape[1] / self.sp_size) * self.sp_size
+
+    #     if n_prompt == "":
+    #         n_prompt = self.sample_neg_prompt
+    #     seed = seed if seed >= 0 else random.randint(0, sys.maxsize)
+    #     # seed_g = torch.Generator(device=self.device)
+    #     torch.manual_seed(seed)
+
+    #     # 加载源视频潜在表示和参考图像
+    #     x_src = self.load_video_frames(source_video_path, size=size)
+    #     C_latent, F_latent, H_latent, W_latent = x_src.shape
+
+    #     # Validate TMD parameters
+    #     if tmd_window_size > F_latent:
+    #         logging.warning(f"tmd_window_size ({tmd_window_size}) > latent frames ({F_latent}). Using full sequence as one window.")
+    #         tmd_window_size = F_latent
+    #         tmd_stride = F_latent
+    #     elif tmd_stride <= 0:
+    #          logging.warning(f"Invalid tmd_stride ({tmd_stride}). Setting stride to window size / 2.")
+    #          tmd_stride = max(1, tmd_window_size // 2)
+             
+             
+    #     # 计算提示词相对位置，通过这个相对位置，可以通过cross-attention定位到对应的空间位置，进而进行相应的编辑操作
+    #     source_words_idx = None
+    #     target_words_idx = None 
+    #     if source_words:
+    #         tk1 = self.text_encoder.tokenizer.tokenizer.tokenize(source_prompt, add_special_tokens=True)
+    #         tk2 = self.text_encoder.tokenizer.tokenizer.tokenize(source_words, add_special_tokens=True)
+    #         source_words_idx = self.find_subtokens_range(tk1[:-1], tk2[:-1])
+            
+    #     if target_words:
+    #         tk1 = self.text_encoder.tokenizer.tokenizer.tokenize(target_prompt, add_special_tokens=True)
+    #         tk2 = self.text_encoder.tokenizer.tokenizer.tokenize(target_words, add_special_tokens=True)
+    #         target_words_idx = self.find_subtokens_range(tk1[:-1], tk2[:-1])
+
+    #     # 编码源和目标文本提示
+    #     if not self.t5_cpu:
+    #         self.text_encoder.model.to(self.device)
+    #         context_src = self.text_encoder([source_prompt], self.device)
+    #         context_tar = self.text_encoder([target_prompt], self.device)
+    #         context_null = self.text_encoder([n_prompt], self.device)
+    #         if offload_model:
+    #             self.text_encoder.model.cpu()
+    #     else:
+    #         context_tar = self.text_encoder([target_prompt], torch.device('cpu'))
+    #         context_src = self.text_encoder([source_prompt], torch.device('cpu'))
+    #         context_null = self.text_encoder([n_prompt], torch.device('cpu'))
+    #         context_src = [t.to(self.device) for t in context_src]
+    #         context_tar = [t.to(self.device) for t in context_tar]
+    #         context_null = [t.to(self.device) for t in context_null]
+
+    #     arg_src_c = {'context': context_src, 'seq_len': seq_len, 'words_indices': source_words_idx, 'block_id': 18, 'type': 'src'}
+    #     arg_tar_c = {'context': context_tar, 'seq_len': seq_len, 'words_indices': target_words_idx, 'block_id': 18, 'type': 'tar'}
+    #     arg_unc = {'context': context_null, 'seq_len': seq_len}
+
+        
+    #     # 初始化编辑路径
+    #     zt_edit = x_src.clone() # [16, 21, 60, 104]: C x Frames x H x W 
+    #     conflict_mask = torch.ones_like(x_src)
+
+    #     # 设置采样调度器
+    #     if sample_solver == 'unipc':
+    #         sample_scheduler = FlowUniPCMultistepScheduler(
+    #             num_train_timesteps=self.num_train_timesteps, shift=1, use_dynamic_shifting=False, solver_order=2)
+    #         sample_scheduler.set_timesteps(sampling_steps, device=self.device, shift=shift)
+    #         timesteps = sample_scheduler.timesteps
+    #     elif sample_solver == 'dpm++':
+    #         sample_scheduler = FlowDPMSolverMultistepScheduler(
+    #             num_train_timesteps=self.num_train_timesteps, shift=1, use_dynamic_shifting=False, solver_order=1)
+    #         sampling_sigmas = get_sampling_sigmas(sampling_steps, shift)
+    #         timesteps, _ = retrieve_timesteps(sample_scheduler, device=self.device, sigmas=sampling_sigmas)
+    #     else:
+    #         raise NotImplementedError("Unsupported solver.")
+
+    #     self.model.to(self.device)
+    #     # 编辑过程
+    #     with amp.autocast(dtype=self.param_dtype), torch.no_grad():
+    #         for index, t in enumerate(tqdm(timesteps)):
+    #             t_next = timesteps[timesteps.tolist().index(t) + 1] if t > timesteps[-1] else 0
+    #             arg_src_c["timestep"] = t
+    #             arg_tar_c["timestep"] = t
+    #             arg_unc["timestep"] = t
+    #             timestep = torch.tensor([t], device=self.device)
+    #             relative_index = nmax_step - (sampling_steps - index)
+    #             v_list = []
+
+    #             if sampling_steps - (index + 1) >= nmax_step:
+    #                 continue
+    #             if sampling_steps - (index + 1) >= nmin_step:
+    #                 t_i = t / 1000.0
+    #                 t_im1 = t_next / 1000.0
+    #                 v_delta_sum = torch.zeros_like(zt_edit)
+    #                 v_worse = torch.zeros_like(zt_edit)
+    #                 v_mask = torch.zeros_like(zt_edit)
+    #                 for time in range(n_avg):
+    #                     # --- Temporal MultiDiffusion Logic ---
+    #                     V_delta_accumulator = torch.zeros_like(zt_edit)
+    #                     window_counts = torch.zeros_like(zt_edit) # Use float for division later
+    #                     window_mask_sum = torch.zeros_like(zt_edit)    
+    #                     fwd_noise = torch.randn_like(zt_edit[:, 0:tmd_window_size, :, :], device=self.device)
+    #                     # for f_start in range(0, F_latent, tmd_stride):
+    #                     if tmd_window_size >= F_latent:
+    #                         window_starts = [0]
+    #                     else:
+    #                         window_starts = list(range(0, F_latent - tmd_window_size, tmd_stride))
+    #                         last_possible_start = F_latent - tmd_window_size
+    #                         if not window_starts or window_starts[-1] < last_possible_start:
+    #                             if last_possible_start >= 0:
+    #                                 window_starts.append(last_possible_start)
+
+    #                     for f_start in window_starts:
+    #                         f_end = F_latent if tmd_window_size >= F_latent else f_start + tmd_window_size
+
+    #                         # --- Calculate V_delta within the window ---
+    #                         # Extract window slices
+    #                         zt_edit_w = zt_edit[:, f_start:f_end, :, :]
+    #                         x_src_w = x_src[:, f_start:f_end, :, :]  
+
+    #                         # 计算 zt_src
+    #                         zt_src = (1 - t_i) * x_src_w + t_i * fwd_noise
+    #                         zt_tar = zt_edit_w + zt_src - x_src_w
+                                                
+                        
+    #                         # 计算源和目标噪声预测
+    #                         noise_pred_src, src_attn_map = self.model([zt_src], t=timestep, **arg_src_c)
+    #                         noise_pred_tar, tar_attn_map = self.model([zt_tar], t=timestep, **arg_tar_c)
+    #                         noise_pred_src, noise_pred_tar = noise_pred_src[0], noise_pred_tar[0]
+    #                         # uncond
+    #                         noise_pred_uncond_src, _ = self.model([zt_src], t=timestep, **arg_unc)
+    #                         noise_pred_uncond_tar, _ = self.model([zt_tar], t=timestep, **arg_unc)
+    #                         noise_pred_uncond_src, noise_pred_uncond_tar = noise_pred_uncond_src[0], noise_pred_uncond_tar[0]
+
+    #                         # 计算引导后的噪声预测
+    #                         noise_pred_src_guided = noise_pred_uncond_src + guide_scale * (noise_pred_src - noise_pred_uncond_src)
+    #                         noise_pred_tar_guided = noise_pred_uncond_tar + tar_guide_scale * (noise_pred_tar - noise_pred_uncond_tar)
+                            
+    #                         sum_attn_mask = torch.zeros_like(zt_edit_w)
+                            
+    #                         conflict_map = self.generate_conflict_map(noise_pred_src_guided, noise_pred_tar_guided)
+    #                         # 用交叉注意力机制计算的mask图
+    #                         raw_mask = self.compute_dynamic_source_mask(conflict_map, 0.5)
+    #                         clamped_mask = torch.clamp(raw_mask, min=0.0, max=1.0)
+    #                         conflict_mask = 5.0 - 4.0 * clamped_mask
+                                                        
+    #                         if src_attn_map is not None:
+    #                             src_attn_mask = self.create_binary_mask(src_attn_map,
+    #                                                                     n=window_size,
+    #                                                                     pooling_mode='avg',
+    #                                                                     threshold=torch.mean(src_attn_map).item(),
+    #                                                                     threshold_method='fixed')
+                                
+    #                             sum_attn_mask += src_attn_mask
+                                
+    #                         if tar_attn_map is not None:
+    #                             tar_attn_mask = self.create_binary_mask(tar_attn_map,
+    #                                                                     n=window_size,
+    #                                                                     pooling_mode='avg',
+    #                                                                     threshold=torch.mean(tar_attn_map).item(),
+    #                                                                     threshold_method='fixed')
+                                
+    #                             sum_attn_mask += tar_attn_mask
+                                
+    #                         sum_attn_mask = torch.clamp(sum_attn_mask, min=0.0, max=1.0)
+                        
+    #                         V_delta = noise_pred_tar_guided - noise_pred_src_guided
+                            
+    #                         # Accumulate results
+    #                         V_delta_accumulator[:, f_start:f_end, :, :] += V_delta
+    #                         window_counts[:, f_start:f_end, :, :] += 1.0
+    #                         window_mask_sum[:, f_start:f_end, :, :] += sum_attn_mask
+
+    #                     V_delta_final = V_delta_accumulator / torch.clamp(window_counts, min=1.0) # Avoid division by zero
+    #                     v_delta_sum += V_delta_final
+    #                     v_list.append(V_delta_final)
+    #                     v_mask += window_mask_sum
+    #                     if time < worse_avg:
+    #                         v_worse += V_delta_final
+
+    #                 v_list = torch.stack(v_list, dim=0) 
+    #                 V_delta_better = v_list.mean(dim=0)
+                    
+    #                 v_trend = []
+    #                 for worse_set in itertools.combinations(v_list, worse_avg):
+    #                     v_worse = torch.zeros_like(V_delta_better)
+    #                     for worse in worse_set:
+    #                         v_worse += worse
+    #                     v_worse = v_worse / worse_avg
+    #                     v_trend.append(V_delta_better - v_worse)
+    #                 v_trend = torch.stack(v_trend, dim=0)
+    #                 v_trend = v_trend.mean(dim=0)
+                    
+    #                 v_mask = torch.clamp(v_mask, min=0.0, max=1.0)
+    #                 v_mask = self.soften_mask_edges(v_mask, decay_factor=decay_factor)
+                    
+    #                 V_delta_final = V_delta_better + (omega - 1) * v_trend
+    #                 V_delta_final = V_delta_final * v_mask
+
+    #                 zt_edit = zt_edit + (t_im1 - t_i) * V_delta_final                
+                    
+    #             else:
+    #                 # 使用tar进行采样
+    #                 noise_pred_uncond, _ = self.model([zt_edit], t=timestep, context=context_null, seq_len=seq_len)
+    #                 noise_pred_cond, _ = self.model([zt_edit], t=timestep, context=context_tar, seq_len=seq_len)
+    #                 noise_pred_cond, noise_pred_uncond = noise_pred_cond[0], noise_pred_uncond[0]
+    #                 noise_pred = noise_pred_uncond + 6 * (
+    #                     noise_pred_cond - noise_pred_uncond)
+
+    #                 temp_x0 = sample_scheduler.step(
+    #                     noise_pred.unsqueeze(0),
+    #                     t,
+    #                     zt_edit.unsqueeze(0),
+    #                     return_dict=False)[0]
+                    
+    #                 zt_edit = temp_x0.squeeze(0)
+             
+    #     # 解码编辑结果
+    #     if offload_model:
+    #         self.model.cpu()
+    #     if self.rank == 0:
+    #         videos = self.vae.decode([zt_edit])
+    #         return videos[0]
+    #     return None
     
 
