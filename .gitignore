@@ -3,6 +3,7 @@ video_list/
 assets/
 videos/
 temp/
+attention_maps/
 *.log
 *.tmp
 *.bak

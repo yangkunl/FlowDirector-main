@@ -4,13 +4,13 @@ python edit.py \
     --base_seed 42 \
     --ckpt_dir /data1/ykl/.cache/huggingface/hub/models--Wan-AI--Wan2.1-T2V-1.3B/snapshots/37ec512624d61f7aa208f7ea8140a131f93afc9a \
     --sample_solver unipc \
-    --source_video_path video_list/bear_g.mp4 \
+    --source_video_path /data1/ykl/FlowDirector-main/0046_blackswan.mp4 \
     --source_prompt "A large brown bear is walking slowly across a rocky terrain in a zoo enclosure, surrounded by stone walls and scattered greenery. The camera remains fixed, capturing the bear's deliberate movements." \
     --source_words "large brown bear" \
     --prompt "A large dinosaur is walking slowly across a rocky terrain in a zoo enclosure, surrounded by stone walls and scattered greenery. The camera remains fixed, capturing the dinosaur's deliberate movements." \
     --target_words "large dinosaur" \
     --sample_guide_scale 3.5 \
-    --tar_guide_scale 10.5 \
+    --tar_guide_scale 7.5 \
     --sample_shift 12 \
     --sample_steps 50 \
     --n_max 40 \

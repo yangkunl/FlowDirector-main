@@ -6,6 +6,8 @@ import os
 import sys
 import imageio
 import warnings
+import json
+from pathlib import Path
 
 warnings.filterwarnings('ignore')
 
@@ -248,9 +250,37 @@ def _parse_args():
         type=float,
         default=0.1,
         help="Window decay factor")
-
+    
+    # 新增批处理相关参数
+    parser.add_argument(
+        "--batch_mode",
+        action="store_true",
+        default=False,
+        help="Enable batch processing mode for dataset editing.")
+    parser.add_argument(
+        "--data_root",
+        type=str,
+        default="/data1/ykl/fivebench",
+        help="Root directory of the dataset.")
+    parser.add_argument(
+        "--prompt_dir",
+        type=str,
+        default=None,
+        help="Directory containing prompt JSON files. If not specified, will use DATA_ROOT/edit_prompt.")
+    parser.add_argument(
+        "--video_dir", 
+        type=str,
+        default=None,
+        help="Directory containing source videos. If not specified, will use DATA_ROOT/videos.")
 
     args = parser.parse_args()
+
+    # 批处理模式的参数处理
+    if args.batch_mode:
+        if args.prompt_dir is None:
+            args.prompt_dir = os.path.join(args.data_root, "edit_prompt")
+        if args.video_dir is None:
+            args.video_dir = os.path.join(args.data_root, "videos")
 
     _validate_args(args)
 
@@ -290,6 +320,188 @@ def save_videos_grid(videos: torch.Tensor, path: str, rescale=False, n_rows=6, f
     elif format == "mp4":
         torchvision.io.write_video(path, np.array(outputs), fps=fps, video_codec='h264', options={'crf': '10'})
 
+
+def edit_batch(args):
+    """批处理编辑函数，一次加载模型处理整个数据集"""
+    rank = int(os.getenv("RANK", 0))
+    world_size = int(os.getenv("WORLD_SIZE", 1))
+    local_rank = int(os.getenv("LOCAL_RANK", 0))
+    device = local_rank
+    _init_logging(rank)
+
+    if args.offload_model is None:
+        args.offload_model = False if world_size > 1 else True
+        logging.info(f"offload_model is not specified, set to {args.offload_model}.")
+    
+    # 分布式初始化逻辑（与edit函数相同）
+    if world_size > 1:
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group(
+            backend="nccl",
+            init_method="env://",
+            rank=rank,
+            world_size=world_size)
+    else:
+        assert not (args.t5_fsdp or args.dit_fsdp), f"t5_fsdp and dit_fsdp are not supported in non-distributed environments."
+        assert not (args.ulysses_size > 1 or args.ring_size > 1), f"context parallel are not supported in non-distributed environments."
+
+    if args.ulysses_size > 1 or args.ring_size > 1:
+        assert args.ulysses_size * args.ring_size == world_size, f"The number of ulysses_size and ring_size should be equal to the world size."
+        from xfuser.core.distributed import (initialize_model_parallel, init_distributed_environment)
+        init_distributed_environment(rank=dist.get_rank(), world_size=dist.get_world_size())
+        initialize_model_parallel(
+            sequence_parallel_degree=dist.get_world_size(),
+            ring_degree=args.ring_size,
+            ulysses_degree=args.ulysses_size,
+        )
+
+    # 初始化prompt扩展器（如果需要）
+    if args.use_prompt_extend:
+        if args.prompt_extend_method == "dashscope":
+            prompt_expander = DashScopePromptExpander(
+                model_name=args.prompt_extend_model, is_vl="i2v" in args.task)
+        elif args.prompt_extend_method == "local_qwen":
+            prompt_expander = QwenPromptExpander(
+                model_name=args.prompt_extend_model,
+                is_vl="i2v" in args.task,
+                device=rank)
+        else:
+            raise NotImplementedError(f"Unsupport prompt_extend_method: {args.prompt_extend_method}")
+
+    cfg = WAN_CONFIGS[args.task]
+    if args.ulysses_size > 1:
+        assert cfg.num_heads % args.ulysses_size == 0, f"`num_heads` must be divisible by `ulysses_size`."
+
+    logging.info(f"Batch processing job args: {args}")
+    logging.info(f"Generation model config: {cfg}")
+
+    # 只加载一次模型
+    logging.info("Loading WanT2V pipeline for batch processing...")
+    wan_t2v = wan.WanT2V(
+        config=cfg,
+        checkpoint_dir=args.ckpt_dir,
+        device_id=device,
+        rank=rank,
+        t5_fsdp=args.t5_fsdp,
+        dit_fsdp=args.dit_fsdp,
+        use_usp=(args.ulysses_size > 1 or args.ring_size > 1),
+        t5_cpu=args.t5_cpu,
+    )
+
+    # 收集所有JSON文件
+    prompt_dir = Path(args.prompt_dir)
+    json_files = list(prompt_dir.glob("*.json"))
+    
+    if not json_files:
+        logging.error(f"No JSON files found in {prompt_dir}")
+        return
+
+    total_processed = 0
+    total_skipped = 0
+
+    # 遍历所有JSON文件
+    for json_file in json_files:
+        logging.info(f"Processing configuration file: {json_file.name}")
+        
+        try:
+            with open(json_file, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except Exception as e:
+            logging.error(f"Failed to read {json_file}: {e}")
+            continue
+
+        # 处理JSON文件中的每个条目
+        for item in data:
+            try:
+                video_name = item['video_name']
+                source_prompt = item['source_prompt'] 
+                target_prompt = item['target_prompt']
+                source_words = item['source_object']
+                target_words = item['target_object']
+                
+                source_video_path = os.path.join(args.video_dir, f"{video_name}.mp4")
+                
+                # 检查视频文件是否存在
+                if not os.path.exists(source_video_path):
+                    logging.warning(f"Video file not found, skipping: {source_video_path}")
+                    total_skipped += 1
+                    continue
+
+                logging.info(f"Processing video: {video_name}.mp4")
+
+                # 处理prompt扩展
+                current_prompt = target_prompt
+                if args.use_prompt_extend:
+                    logging.info("Extending prompt ...")
+                    if rank == 0:
+                        prompt_output = prompt_expander(
+                            target_prompt,
+                            tar_lang=args.prompt_extend_target_lang,
+                            seed=args.base_seed)
+                        if prompt_output.status == False:
+                            logging.info(f"Extending prompt failed: {prompt_output.message}")
+                            logging.info("Falling back to original prompt.")
+                            current_prompt = target_prompt
+                        else:
+                            current_prompt = prompt_output.prompt
+                        extended_prompt = [current_prompt]
+                    else:
+                        extended_prompt = [None]
+                    if dist.is_initialized():
+                        dist.broadcast_object_list(extended_prompt, src=0)
+                    current_prompt = extended_prompt[0]
+                    logging.info(f"Extended prompt: {current_prompt}")
+
+                # 生成视频
+                logging.info(f"Generating edited video for {video_name}...")
+                video = wan_t2v.flowalign_edit(
+                    current_prompt,
+                    size=SIZE_CONFIGS[args.size],
+                    frame_num=args.frame_num,
+                    shift=args.sample_shift,
+                    sample_solver=args.sample_solver,
+                    sampling_steps=args.sample_steps,
+                    guide_scale=args.sample_guide_scale,
+                    tar_guide_scale=args.tar_guide_scale,
+                    seed=args.base_seed,
+                    offload_model=args.offload_model,
+                    source_video_path=source_video_path,
+                    source_prompt=source_prompt,
+                    nmax_step=args.n_max,
+                    nmin_step=args.n_min,
+                    n_avg=args.n_avg,
+                    worse_avg=args.worse_avg,
+                    omega=args.omega,
+                    source_words=source_words,
+                    target_words=target_words,
+                    window_size=args.window_size,
+                    decay_factor=args.decay_factor)
+
+                # 保存结果
+                if rank == 0:
+                    formatted_time = datetime.now().strftime("%m%d_%H%M")
+                    safe_source = source_words.replace(' ', '_').replace('/', '_')
+                    safe_target = target_words.replace(' ', '_').replace('/', '_')
+                    save_file = f"videos/fivebench/{formatted_time}_{safe_source}_{safe_target}_s{args.base_seed}.mp4"
+                    
+                    logging.info(f"Saving generated video to {save_file}")
+                    cache_video(
+                        tensor=video[None],
+                        save_file=save_file,
+                        fps=cfg.sample_fps,
+                        nrow=1,
+                        normalize=True,
+                        value_range=(-1, 1))
+                
+                total_processed += 1
+                logging.info(f"Video {video_name}.mp4 editing completed. Progress: {total_processed} processed, {total_skipped} skipped.")
+
+            except Exception as e:
+                logging.error(f"Error processing item in {json_file}: {e}")
+                total_skipped += 1
+                continue
+
+    logging.info(f"Batch processing completed! Total processed: {total_processed}, Total skipped: {total_skipped}")
 
 def edit(args):
     rank = int(os.getenv("RANK", 0))
@@ -482,7 +694,7 @@ def edit(args):
             formatted_prompt = args.prompt.replace(" ", "_").replace("/",
                                                                      "_")[:30]
             suffix = '.png' if "t2i" in args.task else '.mp4'
-            args.save_file = f"videos/fivebench/{formatted_time}_{args.source_words.replace(' ', '_').replace('/', '_')}_{args.target_words.replace(' ', '_').replace('/', '_')}_s{args.base_seed}" + suffix
+            args.save_file = f"videos/{formatted_time}_{args.source_words.replace(' ', '_').replace('/', '_')}_{args.target_words.replace(' ', '_').replace('/', '_')}_s{args.base_seed}" + suffix
 
         if "t2i" in args.task:
             logging.info(f"Saving generated image to {args.save_file}")
@@ -507,4 +719,7 @@ def edit(args):
 
 if __name__ == "__main__":
     args = _parse_args()
-    edit(args)
+    if args.batch_mode:
+        edit_batch(args)
+    else:
+        edit(args)

@@ -1080,28 +1080,63 @@ class WanT2V:
                     V_delta = noise_pred_tar_guided - noise_pred_src_guided
                     
                     # 简单的注意力掩码（保留视频相关逻辑）
-                    # attn_mask = torch.ones_like(zt_edit)
-                    # if src_attn_map is not None or tar_attn_map is not None:
-                    #     sum_attn_mask = torch.zeros_like(zt_edit)
+                    attn_mask = torch.ones_like(zt_edit)
+                    if src_attn_map is not None or tar_attn_map is not None:
+                        sum_attn_mask = torch.zeros_like(zt_edit)
                         
-                    #     if src_attn_map is not None:
-                    #         src_attn_mask = self.create_binary_mask(src_attn_map,
-                    #                                                 n=window_size,
-                    #                                                 pooling_mode='avg',
-                    #                                                 threshold=torch.mean(src_attn_map).item(),
-                    #                                                 threshold_method='fixed')
-                    #         sum_attn_mask += src_attn_mask
+                        # Create directory for this timestep
+                        step_dir = f"attention_maps/step_{index}_t_{t}"
+                        os.makedirs(step_dir, exist_ok=True)
+                        
+                        if src_attn_map is not None:
+                            src_attn_mask = self.create_binary_mask(src_attn_map,
+                                                                    n=window_size,
+                                                                    pooling_mode='avg',
+                                                                    threshold=torch.mean(src_attn_map).item(),
+                                                                    threshold_method='fixed')
+                            sum_attn_mask += src_attn_mask
                             
-                    #     if tar_attn_map is not None:
-                    #         tar_attn_mask = self.create_binary_mask(tar_attn_map,
-                    #                                                 n=window_size,
-                    #                                                 pooling_mode='avg',
-                    #                                                 threshold=torch.mean(tar_attn_map).item(),
-                    #                                                 threshold_method='fixed')
-                    #         sum_attn_mask += tar_attn_mask
+                            # Save all frames of source attention map
+                            for frame_idx in range(src_attn_map.shape[1]):  # Iterate through frames
+                                # Save original attention map
+                                attn_np = src_attn_map[0, frame_idx].cpu().numpy()  # Take first channel, current frame
+                                attn_np = (attn_np - attn_np.min()) / (attn_np.max() - attn_np.min() + 1e-8) * 255
+                                cv2.imwrite(f"{step_dir}/src_attn_frame_{frame_idx:03d}.png", attn_np.astype(np.uint8))
+                                # Save processed mask
+                                mask_np = src_attn_mask[0, frame_idx].cpu().numpy()
+                                mask_np = (mask_np * 255).astype(np.uint8)
+                                cv2.imwrite(f"{step_dir}/src_mask_frame_{frame_idx:03d}.png", mask_np)
+                        
+                        if tar_attn_map is not None:
+                            tar_attn_mask = self.create_binary_mask(tar_attn_map,
+                                                                    n=window_size,
+                                                                    pooling_mode='avg',
+                                                                    threshold=torch.mean(tar_attn_map).item(),
+                                                                    threshold_method='fixed')
+                            sum_attn_mask += tar_attn_mask
                             
-                    #     attn_mask = torch.clamp(sum_attn_mask, min=0.0, max=1.0)
-                    #     attn_mask = self.soften_mask_edges(attn_mask, decay_factor=decay_factor)
+                            # Save all frames of target attention map
+                            for frame_idx in range(tar_attn_map.shape[1]):  # Iterate through frames
+                                # Save original attention map
+                                attn_np = tar_attn_map[0, frame_idx].cpu().numpy()
+                                attn_np = (attn_np - attn_np.min()) / (attn_np.max() - attn_np.min() + 1e-8) * 255
+                                cv2.imwrite(f"{step_dir}/tar_attn_frame_{frame_idx:03d}.png", attn_np.astype(np.uint8))
+                                # Save processed mask
+                                mask_np = tar_attn_mask[0, frame_idx].cpu().numpy()
+                                mask_np = (mask_np * 255).astype(np.uint8)
+                                cv2.imwrite(f"{step_dir}/tar_mask_frame_{frame_idx:03d}.png", mask_np)
+                            
+                        attn_mask = torch.clamp(sum_attn_mask, min=0.0, max=1.0)
+                        attn_mask = self.soften_mask_edges(attn_mask, decay_factor=decay_factor)
+                        
+                        # Save all frames of final attention mask
+                        for frame_idx in range(attn_mask.shape[1]):
+                            final_mask_np = attn_mask[0, frame_idx].cpu().numpy()
+                            final_mask_np = (final_mask_np * 255).astype(np.uint8)
+                            cv2.imwrite(f"{step_dir}/final_mask_frame_{frame_idx:03d}.png", final_mask_np)
+                        
+                        # Also save the tensor for later use
+                        torch.save(attn_mask.cpu(), f"{step_dir}/final_mask_tensor.pt")
 
                     # 应用掩码后的最终速度差
                     # V_delta_final = V_delta * attn_mask
@@ -1110,6 +1145,7 @@ class WanT2V:
                     # 更新编辑路径
                     zt_edit = zt_edit + (t_im1 - t_i) * V_delta_final \
                         + 0.001 * (zt_src - t_i * noise_pred_src - zt_edit + t_i * noise_pred_tar_guided)
+                    # zt_edit = zt_edit + (t_im1 - t_i) * V_delta_final 
 
                 else:
                     # 后续步骤使用目标引导采样
