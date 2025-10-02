@@ -5,10 +5,10 @@ python edit.py \
     --ckpt_dir /data1/ykl/.cache/huggingface/hub/models--Wan-AI--Wan2.1-T2V-1.3B/snapshots/37ec512624d61f7aa208f7ea8140a131f93afc9a \
     --sample_solver unipc \
     --source_video_path 0001_bus.mp4 \
-    --source_prompt "A city bus is moving steadily along a street lined with trees and construction barriers. The camera remains stationary, capturing the bus's smooth transit through the urban environment." \
-    --source_words "A city bus" \
-    --prompt "A jeep is moving steadily along a street lined with trees and construction barriers. The camera remains stationary, capturing the jeep's smooth transit through the urban environment." \
-    --target_words "A jeep" \
+    --source_prompt "A squirrel is nibbling on a nut while perched on a tree branch in a quiet forest. The camera zooms in slowly to focus on the squirrel." \
+    --source_words "A squirre" \
+    --prompt "A rabbit is nibbling on a nut while perched on a tree branch in a quiet forest. The camera zooms in slowly to focus on the rabbit." \
+    --target_words "A rabbit" \
     --sample_guide_scale 3.5 \
     --tar_guide_scale 10.5 \
     --sample_shift 12 \

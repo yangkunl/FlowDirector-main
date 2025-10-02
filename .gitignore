@@ -3,6 +3,7 @@ video_list/
 assets/
 videos/
 temp/
+gradio_outputs/
 attention_maps/
 *.log
 *.tmp

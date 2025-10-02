@@ -454,7 +454,7 @@ def edit_batch(args):
 
                 # 生成视频
                 logging.info(f"Generating edited video for {video_name}...")
-                video = wan_t2v.flowalign_edit(
+                video = wan_t2v.simple_edit(
                     current_prompt,
                     size=SIZE_CONFIGS[args.size],
                     frame_num=args.frame_num,
@@ -482,7 +482,7 @@ def edit_batch(args):
                     formatted_time = datetime.now().strftime("%m%d_%H%M")
                     safe_source = source_words.replace(' ', '_').replace('/', '_')
                     safe_target = target_words.replace(' ', '_').replace('/', '_')
-                    save_file = f"videos/fivebench/{formatted_time}_{safe_source}_{safe_target}_s{args.base_seed}.mp4"
+                    save_file = f"videos/fivebench2/{formatted_time}_{safe_source}_{safe_target}_s{args.base_seed}.mp4"
                     
                     logging.info(f"Saving generated video to {save_file}")
                     cache_video(

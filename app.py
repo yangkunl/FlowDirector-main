@@ -27,7 +27,7 @@ def _parse_args():
     parser.add_argument(
         "--ckpt",
         type=str,
-        default="./checkpoints/Wan2.1-T2V-1.3B",
+        default="/data1/ykl/.cache/huggingface/hub/models--Wan-AI--Wan2.1-T2V-1.3B/snapshots/37ec512624d61f7aa208f7ea8140a131f93afc9a",
         help="The path to the checkpoint directory.")
 
     return parser.parse_args()
@@ -41,7 +41,8 @@ def generate_safe_filename_part(text, max_len=20):
     return safe_text[:max_len]
 
 def run_video_edit(source_video_path, source_prompt, target_prompt, source_words, target_words, 
-                   omega_value, n_max_value, n_avg_value, progress=gr.Progress(track_tqdm=True)):
+                   omega_value, n_max_value, n_avg_value, sample_guide_scale, tar_guide_scale, 
+                   sample_shift, sample_steps, progress=gr.Progress(track_tqdm=True)):
     if not source_video_path:
         raise gr.Error("Please upload a source video.")
     if not source_prompt:
@@ -82,9 +83,9 @@ def run_video_edit(source_video_path, source_prompt, target_prompt, source_words
         "--source_words", source_words, # Pass as is, even if empty
         "--prompt", target_prompt,
         "--target_words", target_words,
-        "--sample_guide_scale", "3.5",
-        "--tar_guide_scale", "10.5",
-        "--sample_shift", "12",
+        "--sample_guide_scale", str(sample_guide_scale),
+        "--tar_guide_scale", str(tar_guide_scale),
+        "--sample_shift", str(sample_shift),
         "--sample_steps", "50",
         "--n_max", str(n_max_value),
         "--n_min", "0", 
@@ -174,6 +175,9 @@ examples_data = []
 default_omega = 2.75
 default_n_max = 40
 default_n_avg = 4
+default_sample_guide_scale = 3.5  # 添加默认值
+default_tar_guide_scale = 10.5    # 添加默认值
+default_sample_shift = 12        # 添加默认值
 
 for ex_def in examples_to_load_definitions:
     # Assuming .mp4 extension for all videos
@@ -189,7 +193,10 @@ for ex_def in examples_to_load_definitions:
             ex_def["tar_words"],
             default_omega,
             default_n_max,
-            default_n_avg
+            default_n_avg,
+            default_sample_guide_scale,
+            default_tar_guide_scale,
+            default_sample_shift,
         ])
     else:
         print(f"Warning: Example video {example_video_path} not found. Example for '{ex_def['video_base_name']}' will be skipped.")
@@ -332,6 +339,22 @@ with gr.Blocks(theme=gr.themes.Soft(), css="""
                     minimum=0, maximum=5, step=1, value=default_n_avg, label="N_avg",
                     info="Average value for an adaptive param. `worse_avg` will be N_avg // 2."
                 )
+                sample_guide_scale_slider = gr.Slider(
+                    minimum=0.1, maximum=20.0, step=0.1, value=default_sample_guide_scale, 
+                    label="Sample Guide Scale",
+                    info="Controls guidance strength for sampling. Higher values lead to stronger adherence to prompts."
+                )
+                tar_guide_scale_slider = gr.Slider(
+                    minimum=0.1, maximum=20.0, step=0.1, value=default_tar_guide_scale,
+                    label="Target Guide Scale", 
+                    info="Controls guidance strength for target editing. Higher values lead to stronger target edits."
+                )
+                sample_shift_slider = gr.Slider(
+                    minimum=0, maximum=20, step=1, value=default_sample_shift,
+                    label="Sample Shift", 
+                    info="Adjusts temporal consistency. Higher values may improve coherence across frames."    
+                )
+
 
             submit_button = gr.Button("✨ Generate Edited Video", variant="primary")
 
@@ -351,7 +374,10 @@ with gr.Blocks(theme=gr.themes.Soft(), css="""
                 target_words_input,
                 omega_slider,
                 n_max_slider, 
-                n_avg_slider  
+                n_avg_slider,
+                sample_guide_scale_slider,
+                tar_guide_scale_slider,
+                sample_shift_slider
             ],
             outputs=output_video,
             fn=run_video_edit,
@@ -366,7 +392,10 @@ with gr.Blocks(theme=gr.themes.Soft(), css="""
         target_words_input,
         omega_slider,
         n_max_slider, 
-        n_avg_slider  
+        n_avg_slider,
+        sample_guide_scale_slider,
+        tar_guide_scale_slider,
+        sample_shift_slider
     ]
 
     submit_button.click(

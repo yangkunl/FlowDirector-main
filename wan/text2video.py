@@ -312,7 +312,7 @@ class WanT2V:
     #     frames_tensor = torch.stack(frames).permute(1, 0, 2, 3).to(self.device)
     #     latents = self.vae.video_encode(frames_tensor)
     #     return latents # [C, F, H, W]
-    def load_video_frames(self, video_path, size=(832, 480), target_frames=41):
+    def load_video_frames_old(self, video_path, size=(832, 480), target_frames=41):
         r"""
         Load video frames from the given path and preprocess them.
 
@@ -370,6 +370,65 @@ class WanT2V:
         latents = self.vae.video_encode(frames_tensor)
         return latents # [C, target_frames, H, W]
 
+    def load_video_frames(self, video_path, size=(832, 480), target_frames=41):
+        r"""
+            Load video frames from the given path and preprocess them.
+
+            Args:
+                video_path (str): Path to the video file.
+                size (tuple[`int`], *optional*, defaults to (832,480)): Target resolution for resizing frames.
+                target_frames (int, *optional*): Target number of frames to extract. If None, use all frames.
+                                            If provided, frames will be uniformly sampled to match this count.
+
+            Returns:
+                torch.Tensor: Tensor of video frames with shape (C, target_frames, H, W).
+            """
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            raise ValueError(f"Cannot open video file: {video_path}")
+
+        # Get total frame count
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        
+        if target_frames is None:
+            # Use all frames
+            frame_indices = list(range(total_frames))
+        else:
+            # Uniformly sample target_frames from total_frames
+            if target_frames > total_frames:
+                logging.warning(f"target_frames ({target_frames}) > total_frames ({total_frames}). "
+                            f"Will use all {total_frames} frames.")
+                frame_indices = list(range(total_frames))
+            else:
+                # Create uniform sampling indices
+                # 取顺序帧
+                frame_indices = frame_indices = list(range(target_frames))
+        frames = []
+        for frame_idx in frame_indices:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+            ret, frame = cap.read()
+            if not ret:
+                logging.warning(f"Failed to read frame at index {frame_idx}")
+                continue
+                
+            # Convert BGR to RGB
+            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            # Resize frame to target size
+            frame = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+            # Convert to tensor and normalize to [-1, 1]
+            frame = torch.from_numpy(frame).float().permute(2, 0, 1) / 127.5 - 1.0
+            frames.append(frame)
+
+        cap.release()
+        if not frames:
+            raise ValueError(f"No frames found in video: {video_path}")
+
+        # Stack frames into a single tensor
+        frames_tensor = torch.stack(frames).permute(1, 0, 2, 3).to(self.device)
+        latents = self.vae.video_encode(frames_tensor)
+        return latents # [C, target_frames, H, W]
+    
+        
     def find_subtokens_range(self, source_tokens, target_tokens):
         """
         查找 target_tokens 在 source_tokens 中的位置，不包括 '
