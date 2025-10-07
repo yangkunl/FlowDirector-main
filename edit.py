@@ -694,7 +694,7 @@ def edit(args):
             formatted_prompt = args.prompt.replace(" ", "_").replace("/",
                                                                      "_")[:30]
             suffix = '.png' if "t2i" in args.task else '.mp4'
-            args.save_file = f"videos/{formatted_time}_{args.source_words.replace(' ', '_').replace('/', '_')}_{args.target_words.replace(' ', '_').replace('/', '_')}_s{args.base_seed}" + suffix
+            args.save_file = f"videos/fivebench2/{formatted_time}_{args.source_words.replace(' ', '_').replace('/', '_')}_{args.target_words.replace(' ', '_').replace('/', '_')}_s{args.base_seed}" + suffix
 
         if "t2i" in args.task:
             logging.info(f"Saving generated image to {args.save_file}")
@@ -716,7 +716,7 @@ def edit(args):
     logging.info("Finished.")
 
 
-
+# BUG: s
 if __name__ == "__main__":
     args = _parse_args()
     if args.batch_mode:
