@@ -272,7 +272,11 @@ def _parse_args():
         type=str,
         default=None,
         help="Directory containing source videos. If not specified, will use DATA_ROOT/videos.")
-
+    parser.add_argument(
+        "--exp_name",
+        type=str,
+        default="fivebench2",
+        help="Experiment name for saving results in batch mode.")
     args = parser.parse_args()
 
     # 批处理模式的参数处理
@@ -608,7 +612,8 @@ def edit(args):
 
         logging.info(
             f"Generating {'image' if 't2i' in args.task else 'video'} ...")
-        video = wan_t2v.flowalign_edit(
+        logging.info(f"使用原始的edit")
+        video = wan_t2v.simple_edit(
             args.prompt,
             size=SIZE_CONFIGS[args.size],
             frame_num=args.frame_num,
@@ -632,61 +637,62 @@ def edit(args):
             decay_factor=args.decay_factor)
 
     else:
-        if args.prompt is None:
-            args.prompt = EXAMPLE_PROMPT[args.task]["prompt"]
-        if args.image is None:
-            args.image = EXAMPLE_PROMPT[args.task]["image"]
-        logging.info(f"Input prompt: {args.prompt}")
-        logging.info(f"Input image: {args.image}")
+        pass
+        # if args.prompt is None:
+        #     args.prompt = EXAMPLE_PROMPT[args.task]["prompt"]
+        # if args.image is None:
+        #     args.image = EXAMPLE_PROMPT[args.task]["image"]
+        # logging.info(f"Input prompt: {args.prompt}")
+        # logging.info(f"Input image: {args.image}")
 
-        img = Image.open(args.image).convert("RGB")
-        if args.use_prompt_extend:
-            logging.info("Extending prompt ...")
-            if rank == 0:
-                prompt_output = prompt_expander(
-                    args.prompt,
-                    tar_lang=args.prompt_extend_target_lang,
-                    image=img,
-                    seed=args.base_seed)
-                if prompt_output.status == False:
-                    logging.info(
-                        f"Extending prompt failed: {prompt_output.message}")
-                    logging.info("Falling back to original prompt.")
-                    input_prompt = args.prompt
-                else:
-                    input_prompt = prompt_output.prompt
-                input_prompt = [input_prompt]
-            else:
-                input_prompt = [None]
-            if dist.is_initialized():
-                dist.broadcast_object_list(input_prompt, src=0)
-            args.prompt = input_prompt[0]
-            logging.info(f"Extended prompt: {args.prompt}")
+        # img = Image.open(args.image).convert("RGB")
+        # if args.use_prompt_extend:
+        #     logging.info("Extending prompt ...")
+        #     if rank == 0:
+        #         prompt_output = prompt_expander(
+        #             args.prompt,
+        #             tar_lang=args.prompt_extend_target_lang,
+        #             image=img,
+        #             seed=args.base_seed)
+        #         if prompt_output.status == False:
+        #             logging.info(
+        #                 f"Extending prompt failed: {prompt_output.message}")
+        #             logging.info("Falling back to original prompt.")
+        #             input_prompt = args.prompt
+        #         else:
+        #             input_prompt = prompt_output.prompt
+        #         input_prompt = [input_prompt]
+        #     else:
+        #         input_prompt = [None]
+        #     if dist.is_initialized():
+        #         dist.broadcast_object_list(input_prompt, src=0)
+        #     args.prompt = input_prompt[0]
+        #     logging.info(f"Extended prompt: {args.prompt}")
 
-        logging.info("Creating WanI2V pipeline.")
-        wan_i2v = wan.WanI2V(
-            config=cfg,
-            checkpoint_dir=args.ckpt_dir,
-            device_id=device,
-            rank=rank,
-            t5_fsdp=args.t5_fsdp,
-            dit_fsdp=args.dit_fsdp,
-            use_usp=(args.ulysses_size > 1 or args.ring_size > 1),
-            t5_cpu=args.t5_cpu,
-        )
+        # logging.info("Creating WanI2V pipeline.")
+        # wan_i2v = wan.WanI2V(
+        #     config=cfg,
+        #     checkpoint_dir=args.ckpt_dir,
+        #     device_id=device,
+        #     rank=rank,
+        #     t5_fsdp=args.t5_fsdp,
+        #     dit_fsdp=args.dit_fsdp,
+        #     use_usp=(args.ulysses_size > 1 or args.ring_size > 1),
+        #     t5_cpu=args.t5_cpu,
+        # )
 
-        logging.info("Generating video ...")
-        video = wan_i2v.edit(
-            args.prompt,
-            img,
-            max_area=MAX_AREA_CONFIGS[args.size],
-            frame_num=args.frame_num,
-            shift=args.sample_shift,
-            sample_solver=args.sample_solver,
-            sampling_steps=args.sample_steps,
-            guide_scale=args.sample_guide_scale,
-            seed=args.base_seed,
-            offload_model=args.offload_model)
+        # logging.info("Generating video ...")
+        # video = wan_i2v.edit(
+        #     args.prompt,
+        #     img,
+        #     max_area=MAX_AREA_CONFIGS[args.size],
+        #     frame_num=args.frame_num,
+        #     shift=args.sample_shift,
+        #     sample_solver=args.sample_solver,
+        #     sampling_steps=args.sample_steps,
+        #     guide_scale=args.sample_guide_scale,
+        #     seed=args.base_seed,
+        #     offload_model=args.offload_model)
 
     if rank == 0:
         if args.save_file is None:
@@ -694,7 +700,7 @@ def edit(args):
             formatted_prompt = args.prompt.replace(" ", "_").replace("/",
                                                                      "_")[:30]
             suffix = '.png' if "t2i" in args.task else '.mp4'
-            args.save_file = f"videos/fivebench2/{formatted_time}_{args.source_words.replace(' ', '_').replace('/', '_')}_{args.target_words.replace(' ', '_').replace('/', '_')}_s{args.base_seed}" + suffix
+            args.save_file = f"videos/{args.exp_name}/{formatted_time}_{args.source_words.replace(' ', '_').replace('/', '_')}_{args.target_words.replace(' ', '_').replace('/', '_')}_s{args.base_seed}" + suffix
 
         if "t2i" in args.task:
             logging.info(f"Saving generated image to {args.save_file}")

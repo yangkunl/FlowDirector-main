@@ -105,7 +105,8 @@ LOG_FILE="${LOGS_DIR}/run_${TIMESTAMP}.log"
                 --omega "$OMEGA" \
                 --window_size "$WINDOW_SIZE" \
                 --decay_factor "$DECAY_FACTOR" \
-                --frame_num "$FRAME_NUM"
+                --frame_num "$FRAME_NUM" \
+                --exp_name "fivebench_ori_mask" # 新增：实验名称参数
 
             echo "视频 ${video_name}.mp4 的编辑任务完成."
             
