@@ -277,6 +277,11 @@ def _parse_args():
         type=str,
         default="fivebench2",
         help="Experiment name for saving results in batch mode.")
+    parser.add_argument(
+        "--function",
+        type=str,
+        default="simple_edit",
+        help="The editing function to use in WanT2V.")
     args = parser.parse_args()
 
     # 批处理模式的参数处理
@@ -613,7 +618,9 @@ def edit(args):
         logging.info(
             f"Generating {'image' if 't2i' in args.task else 'video'} ...")
         logging.info(f"使用原始的edit")
-        video = wan_t2v.simple_edit(
+        method_name = getattr(args, 'function', 'simple_edit') 
+        method = getattr(wan_t2v, method_name)
+        video = method(
             args.prompt,
             size=SIZE_CONFIGS[args.size],
             frame_num=args.frame_num,
@@ -700,6 +707,8 @@ def edit(args):
             formatted_prompt = args.prompt.replace(" ", "_").replace("/",
                                                                      "_")[:30]
             suffix = '.png' if "t2i" in args.task else '.mp4'
+            if not os.path.exists(f"videos/{args.exp_name}"):
+                os.makedirs(f"videos/{args.exp_name}")
             args.save_file = f"videos/{args.exp_name}/{formatted_time}_{args.source_words.replace(' ', '_').replace('/', '_')}_{args.target_words.replace(' ', '_').replace('/', '_')}_s{args.base_seed}" + suffix
 
         if "t2i" in args.task:

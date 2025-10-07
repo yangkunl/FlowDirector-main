@@ -4,6 +4,8 @@ assets/
 videos/
 temp/
 gradio_outputs/
+debug_reconst_edit/
+debug_reconst_edit2/
 attention_maps/
 *.log
 *.tmp
