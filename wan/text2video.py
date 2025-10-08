@@ -1578,10 +1578,11 @@ class WanT2V:
                     t_im1 = t_next / 1000.0
                     
                     # 生成噪声当index < 20
-                    if index < 40:
-                        fwd_noise = torch.randn_like(zt_edit, device=self.device)
-                    else:
-                        fwd_noise = fwd_noise + torch.randn_like(zt_edit, device=self.device) * 0.1
+                    # if index < 40:
+                    #     fwd_noise = torch.randn_like(zt_edit, device=self.device)
+                    # else:
+                    #     fwd_noise = fwd_noise + torch.randn_like(zt_edit, device=self.device) * 0.1
+                    fwd_noise = torch.randn_like(zt_edit, device=self.device)
                     # 计算源路径和目标路径
                     zt_src = (1 - t_i) * x_src + t_i * fwd_noise
                     zt_tar = zt_edit + zt_src - x_src
@@ -1603,33 +1604,36 @@ class WanT2V:
                     noise_pred_tar_guided = noise_pred_uncond_tar + tar_guide_scale * (noise_pred_tar - noise_pred_uncond_tar)
                     
                     # 核心:只是两个速度场相减
-                    V_delta = noise_pred_tar_guided - noise_pred_src_guided
+                    V_delta = noise_pred_tar_guided - noise_pred_src_guided + 0.15 * (zt_src - t_i * noise_pred_src - zt_edit + t_i * noise_pred_tar)
                      # 简单的注意力掩码（保留视频相关逻辑）
                     attn_mask = torch.ones_like(zt_edit)
-                    if src_attn_map is not None or tar_attn_map is not None:
-                        sum_attn_mask = torch.zeros_like(zt_edit)
-                        
-                        if src_attn_map is not None:
-                            src_attn_mask = self.create_binary_mask(src_attn_map,
-                                                                    n=window_size,
-                                                                    pooling_mode='avg',
-                                                                    threshold=torch.mean(src_attn_map).item(),
-                                                                    threshold_method='fixed')
-                            sum_attn_mask += src_attn_mask
+                    if index < 48:
+                        if src_attn_map is not None or tar_attn_map is not None:
+                            sum_attn_mask = torch.zeros_like(zt_edit)
                             
-                        if tar_attn_map is not None:
-                            tar_attn_mask = self.create_binary_mask(tar_attn_map,
-                                                                    n=window_size,
-                                                                    pooling_mode='avg',
-                                                                    threshold=torch.mean(tar_attn_map).item(),
-                                                                    threshold_method='fixed')
-                            sum_attn_mask += tar_attn_mask
-                            
-                        attn_mask = torch.clamp(sum_attn_mask, min=0.0, max=1.0)
-                        attn_mask = self.soften_mask_edges(attn_mask, decay_factor=decay_factor)
+                            if src_attn_map is not None:
+                                src_attn_mask = self.create_binary_mask(src_attn_map,
+                                                                        n=window_size,
+                                                                        pooling_mode='avg',
+                                                                        threshold=torch.mean(src_attn_map).item(),
+                                                                        threshold_method='fixed')
+                                sum_attn_mask += src_attn_mask
+                                
+                            if tar_attn_map is not None:
+                                tar_attn_mask = self.create_binary_mask(tar_attn_map,
+                                                                        n=window_size,
+                                                                        pooling_mode='avg',
+                                                                        threshold=torch.mean(tar_attn_map).item(),
+                                                                        threshold_method='fixed')
+                                sum_attn_mask += tar_attn_mask
+                                
+                            attn_mask = torch.clamp(sum_attn_mask, min=0.0, max=1.0)
+                            attn_mask = self.soften_mask_edges(attn_mask, decay_factor=decay_factor)
 
-                    # V_delta_final = V_delta * attn_mask
-                    V_delta_final = V_delta
+                        V_delta_final = V_delta * attn_mask
+                    else:
+                        V_delta_final = V_delta
+                    # V_delta_final = V_delta
 
                     # 更新编辑路径
                     zt_edit = zt_edit + (t_im1 - t_i) * V_delta_final
