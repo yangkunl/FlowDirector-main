@@ -106,7 +106,7 @@ def generate_safe_filename_part(text, max_len=20):
 
 def run_video_edit_optimized(source_video_path, source_prompt, target_prompt, source_words, target_words, 
                            omega_value, n_max_value, n_avg_value, sample_guide_scale, tar_guide_scale, 
-                           sample_shift, sample_steps, progress=gr.Progress(track_tqdm=True)):
+                           sample_shift, function_name, progress=gr.Progress(track_tqdm=True)):
     """Optimized video editing function using pre-loaded model"""
     if not source_video_path:
         raise gr.Error("Please upload a source video.")
@@ -121,6 +121,7 @@ def run_video_edit_optimized(source_video_path, source_prompt, target_prompt, so
 
     progress(0, desc="Preparing for video editing...")
     print(f"Source video received at: {source_video_path}")
+    print(f"Function: {function_name}")
     print(f"Omega value: {omega_value}")
     print(f"N_max value: {n_max_value}")
     print(f"N_avg value: {n_avg_value}")
@@ -132,7 +133,7 @@ def run_video_edit_optimized(source_video_path, source_prompt, target_prompt, so
     src_words_fn = generate_safe_filename_part(source_words)
     tar_words_fn = generate_safe_filename_part(target_words)
     
-    output_filename_base = f"{timestamp}_{src_words_fn}_to_{tar_words_fn}_traget{tar_guide_scale}_source{sample_guide_scale}_nmax{n_max_value}"
+    output_filename_base = f"{timestamp}_{function_name}_{src_words_fn}_to_{tar_words_fn}_traget{tar_guide_scale}_source{sample_guide_scale}_nmax{n_max_value}"
     output_video_path = os.path.join(OUTPUT_DIR, f"{output_filename_base}.mp4")
 
     progress(0.1, desc="Getting model...")
@@ -141,10 +142,16 @@ def run_video_edit_optimized(source_video_path, source_prompt, target_prompt, so
         # Get the pre-loaded model
         wan_t2v = model_manager.get_model()
         
-        progress(0.2, desc="Starting video editing with pre-loaded model...")
+        # Get the method dynamically
+        if not hasattr(wan_t2v, function_name):
+            raise gr.Error(f"Function '{function_name}' is not available in the model.")
         
-        # Use the model directly instead of subprocess
-        video = wan_t2v.edit(
+        method = getattr(wan_t2v, function_name)
+        
+        progress(0.2, desc=f"Starting video editing with {function_name}...")
+        
+        # Use the model method dynamically
+        video = method(
             target_prompt,
             size=SIZE_CONFIGS["832*480"],
             frame_num=41,
@@ -235,6 +242,7 @@ default_n_avg = 4
 default_sample_guide_scale = 3.5  # 添加默认值
 default_tar_guide_scale = 10.5    # 添加默认值
 default_sample_shift = 12        # 添加默认值
+default_function = "edit"         # 添加默认功能
 
 for ex_def in examples_to_load_definitions:
     # Assuming .mp4 extension for all videos
@@ -254,6 +262,7 @@ for ex_def in examples_to_load_definitions:
             default_sample_guide_scale,
             default_tar_guide_scale,
             default_sample_shift,
+            default_function,  # 添加function参数
         ])
     else:
         print(f"Warning: Example video {example_video_path} not found. Example for '{ex_def['video_base_name']}' will be skipped.")
@@ -384,6 +393,12 @@ with gr.Blocks(theme=gr.themes.Soft(), css="""
                 )
 
             with gr.Accordion("🔧 Advanced Parameters", open=False):
+                function_dropdown = gr.Dropdown(
+                    choices=["reconst_edit", "simple_edit", "simple_edit_withmask"],
+                    value=default_function,
+                    label="Function",
+                    info="Select the editing method to use. Different methods may have different effects and performance."
+                )
                 omega_slider = gr.Slider(
                     minimum=0.0, maximum=5.0, step=0.05, value=default_omega, label="Omega (ω)",
                     info="Controls the intensity/style of the edit. Higher values might lead to stronger edits."
@@ -434,7 +449,8 @@ with gr.Blocks(theme=gr.themes.Soft(), css="""
                 n_avg_slider,
                 sample_guide_scale_slider,
                 tar_guide_scale_slider,
-                sample_shift_slider
+                sample_shift_slider,
+                function_dropdown,  # 添加function_dropdown
             ],
             outputs=output_video,
             fn=run_video_edit_optimized,
@@ -452,7 +468,8 @@ with gr.Blocks(theme=gr.themes.Soft(), css="""
         n_avg_slider,
         sample_guide_scale_slider,
         tar_guide_scale_slider,
-        sample_shift_slider
+        sample_shift_slider,
+        function_dropdown,  # 添加function_dropdown
     ]
 
     submit_button.click(

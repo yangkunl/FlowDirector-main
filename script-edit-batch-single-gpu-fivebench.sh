@@ -13,7 +13,7 @@ SAMPLE_GUIDE_SCALE=3.5
 TAR_GUIDE_SCALE=7.5
 SAMPLE_SHIFT=12
 SAMPLE_STEPS=50
-N_MAX=40
+N_MAX=38
 N_MIN=0
 N_AVG=4
 WORSE_AVG=2
@@ -106,8 +106,8 @@ LOG_FILE="${LOGS_DIR}/run_${TIMESTAMP}.log"
                 --window_size "$WINDOW_SIZE" \
                 --decay_factor "$DECAY_FACTOR" \
                 --frame_num "$FRAME_NUM" \
-                --exp_name "fivebench_ori_mask" # 新增：实验名称参数
-
+                --exp_name "fivebench_ori_mask" \
+                --function "reconst_edit_only_mask"
             echo "视频 ${video_name}.mp4 的编辑任务完成."
             
         done
