@@ -5,15 +5,14 @@ python edit.py \
     --ckpt_dir /data1/ykl/.cache/huggingface/hub/models--Wan-AI--Wan2.1-T2V-1.3B/snapshots/37ec512624d61f7aa208f7ea8140a131f93afc9a \
     --sample_solver unipc \
     --source_video_path 0001_bus.mp4 \
-    --source_prompt "A city bus is moving steadily along a street lined with trees and construction barriers. The camera remains stationary, capturing the bus's smooth transit through the urban environment."\    
-    --source_words "A city bus" \
+    --source_prompt " "\  --source_words "A city bus" \
     --prompt "A jeep is moving steadily along a street lined with trees and construction barriers. The camera remains stationary, capturing the jeep's smooth transit through the urban environment." \
     --target_words "A jeep" \
     --sample_guide_scale 3.5 \
     --tar_guide_scale 10.5 \
     --sample_shift 12 \
     --sample_steps 50 \
-    --n_max 40 \
+    --n_max 38 \
     --n_min 0 \
     --n_avg 4 \
     --worse_avg 2 \
@@ -21,3 +20,5 @@ python edit.py \
     --window_size 11 \
     --decay_factor 0.25 \
     --frame_num 41 \
+    --function "simple_edit_withmask" \
+    --exp_name "fivebench_val_method"
